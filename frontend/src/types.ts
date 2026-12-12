@@ -28,15 +28,17 @@ export interface Entry {
   movieId: number;
   status: "WATCHLIST" | "WATCHED";
 }
-export interface Review {
+export interface RatingSummary {
   movieId: number;
   stars: number;
+}
+export interface Review extends RatingSummary {
   body: string;
 }
 export interface Library {
   entries: Entry[];
   movies: Movie[];
-  reviews: Review[];
+  reviews: RatingSummary[];
 }
 export interface MoviePage {
   items: Movie[];
@@ -52,6 +54,21 @@ export interface Pick {
   movie: Movie;
   reason: string;
   exploration: boolean;
+}
+export interface RecommendationStatus {
+  tasteGenres: { name: string; count: number }[];
+  engine: Pick["engine"];
+  modelVersion: string | null;
+  mappedRatings: number;
+  mappedMovies: number;
+  minimumRatings: number;
+  ready: boolean;
+  message: string;
+  model: { rank?: number; trainingItems?: number };
+}
+export interface RecommendationPage {
+  picks: Pick[];
+  status: RecommendationStatus;
 }
 
 export interface Profile {
@@ -122,16 +139,25 @@ export interface RecommendationMetrics {
     version: string;
     mode: string;
     segment: string;
+    experimentId?: string | null;
+    experimentArm?: "control" | "treatment" | null;
+    tailExposed?: number | null;
+    tailShare?: number | null;
+    distinctExposed?: number;
     users: number;
     requests: number;
     served: number;
     exposed: number;
     clicked: number;
     saved: number;
+    dismissed: number;
     rated: number;
     highlyRated: number;
+    lowRated: number;
     clickRate: number | null;
     saveRate: number | null;
+    dismissRate: number | null;
     ratingRate: number | null;
+    highRatingShare: number | null;
   }[];
 }

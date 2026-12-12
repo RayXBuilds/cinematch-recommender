@@ -1,0 +1,107 @@
+{
+  "phase" : "test",
+  "hashes" : {
+    "catalog" : "d914c5d60bfb587feb66597925f66a28cd127b18bee182d9446fafdd51b93cdf",
+    "mappings" : "a3a0ea65bd3819d57f0b350270e59cf3f05aea9dbf770ce5ff7058dc1663e5f0",
+    "ratings" : "676671f16b61f6cc0a2756f0da5e5073f60654e2f87e30303973a8ba8db91313"
+  },
+  "cutoff" : 975768738,
+  "trainRows" : 653923,
+  "mappedMovies" : 90,
+  "users" : 561,
+  "popularity" : [ {
+    "ratings" : 3,
+    "ndcg" : 0.37687317586225194,
+    "recall" : 0.48149958631309375,
+    "precision" : 0.22355912061794414,
+    "headShare" : 0.5904634581105169,
+    "distinct" : 78
+  }, {
+    "ratings" : 5,
+    "ndcg" : 0.37687317586225194,
+    "recall" : 0.48149958631309375,
+    "precision" : 0.22355912061794414,
+    "headShare" : 0.5904634581105169,
+    "distinct" : 78
+  }, {
+    "ratings" : 10,
+    "ndcg" : 0.37687317586225194,
+    "recall" : 0.48149958631309375,
+    "precision" : 0.22355912061794414,
+    "headShare" : 0.5904634581105169,
+    "distinct" : 78
+  } ],
+  "weight_0.0" : [ {
+    "ratings" : 3,
+    "ndcg" : 0.24314690585359083,
+    "recall" : 0.3120016583472981,
+    "precision" : 0.14393939393939395,
+    "headShare" : 0.21212121212121213,
+    "distinct" : 90
+  }, {
+    "ratings" : 5,
+    "ndcg" : 0.25658579393544795,
+    "recall" : 0.32784299602074135,
+    "precision" : 0.15002970885323827,
+    "headShare" : 0.20825906120023768,
+    "distinct" : 89
+  }, {
+    "ratings" : 10,
+    "ndcg" : 0.2802945068260411,
+    "recall" : 0.35193292033928936,
+    "precision" : 0.15819964349376114,
+    "headShare" : 0.21449792038027332,
+    "distinct" : 90
+  } ],
+  "weight_0.2" : [ {
+    "ratings" : 3,
+    "ndcg" : 0.29522227496056475,
+    "recall" : 0.3760321668965836,
+    "precision" : 0.17335115864527628,
+    "headShare" : 0.28921568627450983,
+    "distinct" : 90
+  }, {
+    "ratings" : 5,
+    "ndcg" : 0.3030053481935031,
+    "recall" : 0.38785102023329454,
+    "precision" : 0.17424242424242425,
+    "headShare" : 0.28995840760546643,
+    "distinct" : 89
+  }, {
+    "ratings" : 10,
+    "ndcg" : 0.3376558582751065,
+    "recall" : 0.41703203164237956,
+    "precision" : 0.18790849673202614,
+    "headShare" : 0.3057040998217469,
+    "distinct" : 89
+  } ],
+  "selectedWeight" : 0.2,
+  "passesGuardrails" : true,
+  "pairedNdcgDelta95" : [ 0.045992645446067605, 0.057577128160737116 ],
+  "catalogSize" : 923,
+  "catalogComparison" : [ {
+    "distinctAfter" : 514,
+    "distinctBefore" : 512,
+    "mappedAfter" : 4704,
+    "mappedBefore" : 4725,
+    "overlap" : 5869,
+    "ratings" : 3,
+    "slots" : 6732
+  }, {
+    "distinctAfter" : 487,
+    "distinctBefore" : 483,
+    "mappedAfter" : 5262,
+    "mappedBefore" : 5278,
+    "overlap" : 5801,
+    "ratings" : 5,
+    "slots" : 6732
+  }, {
+    "distinctAfter" : 382,
+    "distinctBefore" : 392,
+    "mappedAfter" : 5801,
+    "mappedBefore" : 5824,
+    "overlap" : 5618,
+    "ratings" : 10,
+    "slots" : 6732
+  } ]
+}

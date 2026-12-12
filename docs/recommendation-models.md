@@ -2,13 +2,23 @@
 
 [返回 README](../README.md) · [算法公式](recommendation.md) · [独立模型评估](recommendation-model-evaluation.md)
 
-这一版恢复了实际的矩阵分解训练能力：Java 21 实现显式评分 ALS-WR，离线交替学习用户和电影向量，持久化电影向量；推荐请求使用用户**最新评分**求解个人向量，再与内容、邻域协同和口碑融合。它是适合个人项目的单进程实现，没有部署 Spark / Kafka，也不是流式重训全局模型。
+系统用 Java 21 实现显式评分 ALS-WR。离线训练交替学习用户和电影向量，持久化电影向量。推荐请求使用用户**最新评分**求解个人向量，再与内容、邻域协同和口碑融合。单次训练由接收任务的应用进程执行，共用数据库的实例通过任务租约协调。
 
 ## 1. 先启动应用
 
-按 [部署指南](deployment.md) 启动新版并初始化自己的管理员账号。Flyway V7 自动创建模型版本表和活动版本指针。已有电影、账号、片单和评分不变；升级前先停服务备份数据库。首次启动未训练模型时，原混合推荐仍可使用。
+按 [部署指南](deployment.md) 启动新版并初始化自己的管理员账号。Flyway V7 创建模型版本表和活动版本指针，[V12](../backend/src/main/resources/db/migration/V12__training_lease.sql) 为任务增加租约到期时间。升级前等待旧版训练完成，停止所有旧版实例并备份数据库。旧版未完成任务缺少租约，新版启动时会将其标记为 FAILED。已有电影、账号、片单和评分不变。首次启动未训练模型时，原混合推荐仍可使用。
 
 推荐页 `/picks` 提供观影指纹、真实模型状态、评分引导、精选与探索模式。观影指纹展示已评分电影的类型计数，按最大值归一化；它不是准确率或模型向量的可视化。至少为 3 部活动模型覆盖的电影评分后，个人向量参与推荐；新增、编辑、删除评分在下一次请求生效。未匹配电影仍保留内容 / 邻域推荐。
+
+### 排序开关与版本兼容
+
+新训练的 `cinematch.als.v2` 模型在电影向量外保存按电影统计的评分数 `ratingCounts`。旧 `cinematch.als.v1` 模型仍可加载，沿用原有 ALS 融合。升级不会自动重训或切换活动版本。使用新策略需要训练并启用 v2 模型。具体适用条件、历史对照与覆盖变化见[少量评分评估](recommendation-sparse-evaluation.md)。
+
+原有少量评分数量修正默认开启。启动参数 `--app.recommender.sparse-ranking=false` 可以关闭排序修正，保留活动模型和原始预测。各实例应使用相同配置。关闭修正后新训练的文件仍为 v2。要回退推荐算法，可以在新版程序中重新启用保留的 v1 模型。旧程序无法加载 v2 模型，如需回退程序，应使用配套的升级前数据库和模型备份。
+
+新训练版本的 `summary.mappedSupport` 给出单片训练人数为 1–4、5–9、10–19、20 及以上的有效映射电影数和中位数。该值来自训练完成时的模型，包含训练时追加的站内评分，之后修改个人评分不会更新旧报告。没有统计的旧版本仍能正常使用。
+
+[样本加权](recommendation-confidence-evaluation.md)使用 v2 模型原有的 `ratingCounts`，无需为启用该策略重新训练。这个开关独立于摘要显示，默认关闭。禁用 `app.recommender.sparse-ranking` 也会使样本加权停止生效。
 
 ## 2. 准备训练源
 
@@ -78,9 +88,33 @@ python3 scripts/prepare_recommender.py \
 
 支持官方 `::` 分隔的 1M 文件、旧项目逗号分隔文件，以及 MovieLens CSV。下载数据前阅读并遵守 [GroupLens 使用条件](https://grouplens.org/datasets/movielens/1m/)；链接表格式见 [官方说明](https://files.grouplens.org/datasets/movielens/ml-latest-small-README.html)。原始文件、匿名评分与训练快照不再分发。
 
-映射链为：本站豆瓣来源 ID → Wikidata IMDb ID → MovieLens links → MovieLens 电影 ID。不同 MovieLens 文件间还必须符合标题标准化和上映年份，本站年份也必须一致。手工种子只有在现有目录中“标题 + 年份”唯一对应时才进入这条链。重复、歧义、年份冲突、不在评分文件中的电影跳过；不会把两个系统的数字 ID 直接当作同一部电影。
+匹配从本站豆瓣来源 ID 和 URL 出发，经 Wikidata 的 IMDb ID、MovieLens 链接表定位外部电影，并核对上映年份。双方提供 TMDB ID 时还要一致。跨包连接还会比较两个 MovieLens 电影表的标准化标题和年份。缺少来源的电影只能通过片库内唯一的标题与年份组合进入这条链。脚本排除多义映射、矛盾编号、重复站内电影及无评分电影，具体原因保存在报告中。
 
 输出 `ratings.csv`、`mappings.json`、`manifest.json`（行数及 SHA-256）、`mapping-report.json`（匹配依据与排除原因）。输出目录必须是新目录；更新时使用新版本名，例如 `movielens-1m-v2`，不覆盖旧训练源。训练开始时再次校验文件、实际行数和当前目录身份，过期映射会跳过。
+
+### C. MovieLens latest-small 独立训练源
+
+本地缓存的 2018 年版有 100,836 条评分、610 位用户，9,724 部电影实际收到评分。923 部电影中有 590 部可严格匹配，其中 154 部仅有 1–4 条评分。保留原来的 1M 数据和模型，两个来源分别训练。两个包的用户编号不能直接合并。需要的 ZIP 和 Wikidata 文件与上节相同。
+
+在仓库根目录执行以下命令。连接的后端必须是目标训练库对应实例，脚本只读公开片库。保持 `ml-latest-small` 的三个 CSV 在同一个目录。
+
+```sh
+unzip -n .cache/recommender/ml-latest-small.zip \
+  'ml-latest-small/movies.csv' 'ml-latest-small/links.csv' \
+  'ml-latest-small/ratings.csv' 'ml-latest-small/README.txt' -d .cache/recommender
+
+python3 scripts/prepare_recommender.py \
+  --movielens .cache/recommender/ml-latest-small \
+  --wikidata .cache/catalog/wikidata-links.json \
+  --catalog-metadata data/catalog/movies.json \
+  --base-url http://127.0.0.1:8080 \
+  --name movielens-small \
+  --output backend/.data/recommender/datasets/movielens-small
+```
+
+检查 `manifest.json` 的 `catalogIdMode` 为 `live`，并查看 `mapping-report.json` 的 `summary`。确认 `mappedItems`、`mappedRatings`、每片评分数量分布和拒绝原因后，可在后台选择 `movielens-small` 独立训练。训练不会自动切换活动版本。该数据源接近当前单机 1 万部训练电影的限制，使用不同版本时以实际输出为准。
+
+只做[离线评估](recommendation-tail-evaluation.md)时，可用 `--offline-catalog` 替代 `--base-url`，输出到独立的缓存目录。离线编号按文件顺序生成，无法代替数据库主键。服务把此类清单标为不可用，并在加载时再次拒绝。缺少编号模式的旧版清单仍按原有站内编号加载。
 
 ## 3. 训练、启用、回退
 
@@ -88,9 +122,9 @@ python3 scripts/prepare_recommender.py \
 2. 默认 16 维、15 轮、正则 0.1、随机种子 42。点击“开始训练”；状态经过 QUEUED → RUNNING → READY / FAILED，页面显示迭代进度。
 3. 训练使用独立后台线程；当前活动模型继续服务。外部训练源会追加已映射的本站评分，本地用户使用负 ID，与正 ID 的外部匿名用户隔离。
 4. 按 [评估步骤](recommendation-model-evaluation.md) 检查方案。READY 仅表示训练成功，`summary.evaluated=false` 不会被伪装成通过效果评估。
-5. 点击“启用此版本”。事务更新单条活动指针，下一次推荐读取新版本。至少 3 部有效电影映射才能启用。
+5. 点击“启用此版本”。程序每批按映射 ID 查询最多 128 部电影，确认至少 3 部有效后，在事务中更新活动指针。下一次推荐读取新版本。
 6. 回退时启用保留的旧版本，或者点击“停用模型”恢复原混合推荐。活动模型与训练中任务不允许删除；非活动版本需点击二次确认。最多保留 10 个任务记录。
-7. “导出模型”保存电影向量、映射、参数和摘要，不包含历史用户向量或原始评分。当前没有网页导入导出文件的入口；灾难恢复通过数据库备份，导出用于审查和外部使用。
+7. “导出模型”保存电影向量、v2 的各电影评分数、映射、参数和摘要，不包含历史用户向量或原始评分。当前没有网页导入导出文件的入口；灾难恢复通过数据库备份，导出用于审查和外部使用。
 
 也可在一次性的启动中训练并启用默认参数模型（工作目录为 `backend`）：
 
@@ -100,7 +134,14 @@ java -jar /absolute/path/to/cinematch.jar \
   --app.recommender.activate=true
 ```
 
-训练结束后后续启动应移除这两个参数，否则每次启动会创建新任务。`activate` 默认 false；只有明确设置 true 才在训练成功后启用。训练源清单缺失会导致该启动命令失败；后台校验或训练失败会记录 FAILED，普通启动不依赖外部训练数据。
+仅在负责本次训练的实例上临时设置这两个参数，完成后移除。已有任务处于排队或运行状态时，后启动的实例会记录日志并跳过本次训练，继续启动应用。前一任务已经结束时，保留参数重启会创建新任务。`activate` 默认 false。明确设置 true 时，训练成果和活动指针在同一事务内发布。训练源清单缺失或已达到 10 个任务的上限，仍会导致该启动命令失败。普通启动不依赖外部训练数据。
+
+### 多实例协调和恢复
+
+- 共用数据库的实例通过事务锁定活动指针所在行，在创建任务前检查已有任务。每次提交生成独立任务 ID。只允许一个有效的排队或运行任务，管理员重复提交返回 HTTP 409。
+- [任务租约](../backend/src/main/java/com/cinematch/recommender/TrainingLease.java) 使用数据库时间。执行实例每 20 秒尝试续约，连续 90 秒未能续约时租约到期。启动应用、创建任务或后台心跳检查时会将失效任务标记为 FAILED。其他实例启动不会中断有效任务。
+- 租约到期后，原执行实例即使恢复也无法继续写入进度、发布成果或自动切换模型。中断任务由管理员在排查后重新提交。任务不会跨节点续算。后台线程提交失败时，接口返回 HTTP 503。
+- 训练文件和快照由接收任务的实例读写。使用多个实例时，统一挂载训练目录，或将训练请求固定到准备好数据的实例。登录会话配置仍按 [部署指南](deployment.md) 处理。
 
 ## 4. 数据与持久化
 
@@ -112,7 +153,7 @@ recommender/
   runs/<model-uuid>/           # 该次实际评分、映射、摘要和校验值
 ```
 
-模型权重与映射保存在数据库 `recommendation_models`，活动版本在 `recommendation_model_state`。重启会重新加载活动模型；中断中的训练任务标记 FAILED，需重新创建。已创建快照采用 CREATE_NEW 写入，删除后台版本不自动删除快照；清理前确认不再需要复现，限制目录访问并与数据库一起备份。数据库恢复后只要电影身份仍匹配即可继续服务，推理不依赖 datasets 目录。runs 记录实际训练输入用于审计和程序化复现，含站内负 ID 命名空间时不能直接作为外部数据集导入；后台重新训练仍从已准备的 datasets 或本站评分读取。
+模型权重与映射保存在数据库 `recommendation_models`，活动版本在 `recommendation_model_state`。重启后按活动版本指针重新加载模型。快照使用 CREATE_NEW 写入，删除后台版本会保留快照。请限制目录访问并与数据库一起备份，清理前确认不再需要复现。数据库恢复后只要电影身份仍匹配即可继续服务，推理不依赖 datasets 目录。`runs` 记录实际训练输入，支持审计和程序化复现。含站内负 ID 的快照无法直接作为外部数据集导入。后台重新训练仍从已准备的 `datasets` 或本站评分读取。
 
 Compose 已加入 `model-data` 命名卷，保留训练源和快照。外部数据可在准备后导入卷：
 
@@ -139,6 +180,6 @@ docker compose exec app ls /app/.data/recommender/datasets/movielens-1m
 | `GET /api/admin/recommender/models/{id}/export` | 导出无原始评分的模型 |
 | `DELETE /api/admin/recommender/models/{id}` | 删除非活动、非训练中版本 |
 
-所有管理接口需要 ADMIN，写操作需要 Session CSRF；训练 API 不接受任意文件路径或远程 URL。单机上限：200 万评分、10 万用户、1 万训练电影、32 维、30 轮；默认值用于个人项目，允许上限不代表已完成最大规模并发测试。当前只支持一个应用实例管理训练，不支持多实例训练协调。建议至少预留 1 GB JVM 堆并依据实际数据监控内存；全量百万评分本机实测见评估记录。
+所有管理接口需要 ADMIN，写操作需要 Session CSRF。训练 API 不接受任意文件路径或远程 URL。每个任务使用单机 CPU 和内存，最多支持 200 万评分、10 万用户、1 万训练电影、32 维、30 轮。该上限尚未经过最大规模并发测试。建议至少预留 1 GB JVM 堆并依据实际数据监控内存。全量百万评分本机实测见评估记录。
 
-推荐模型属于评分的派生数据。编辑、删除评分会立即改变个人 fold-in，但旧全局电影向量和历史训练快照仍反映训练时的数据；需要清除其全局影响时，重新准备数据并训练，停用并删除旧版本及相关快照、备份。个人中心“停止推荐观察”只控制曝光等观察记录，不会停止使用评分进行推荐。
+推荐模型属于评分的派生数据。编辑、删除评分会立即改变个人 fold-in，但旧全局电影向量和历史训练快照仍反映训练时的数据；需要清除其全局影响时，重新准备数据并训练，停用并删除旧版本及相关快照、备份。个人中心暂停观察会停止新观察记录及两类实验分流，仍可使用个人评分生成常规推荐。

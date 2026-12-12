@@ -2,6 +2,7 @@
 .tools
 .cache
 .env
+**/cinematch-*.zip
 **/node_modules
 **/dist
 **/target

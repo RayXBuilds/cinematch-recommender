@@ -11,6 +11,15 @@ type Dataset = {
   available: boolean;
   message: string;
 };
+const supportBands = [
+  ["oneToFour", "1–4 人"],
+  ["fiveToNine", "5–9 人"],
+  ["tenToNineteen", "10–19 人"],
+  ["twentyPlus", "20 人及以上"],
+] as const;
+type MappedSupport = Record<(typeof supportBands)[number][0], number> & {
+  median: number;
+};
 type Version = {
   id: string;
   dataset: string;
@@ -22,7 +31,12 @@ type Version = {
     regularization: number;
     seed: number;
   };
-  summary: Record<string, unknown>;
+  summary: {
+    ratings?: number;
+    mappedItems?: number;
+    trainingMillis?: number;
+    mappedSupport?: MappedSupport;
+  };
   error: string | null;
   createdAt: string;
   active: boolean;
@@ -195,7 +209,7 @@ onUnmounted(() => {
       {{ selected.mappedItems }} 部本站映射。{{ selected.message }}
     </p>
     <p class="muted small">
-      训练完成不等于效果提升；请先按项目评估文档验证，再启用。最多保留 10
+      请先按项目评估文档验证推荐效果，再启用模型。最多保留 10
       个版本，原始评分与训练快照仅存于服务器。
     </p>
     <div v-if="!models.length" class="empty-state">
@@ -238,6 +252,36 @@ onUnmounted(() => {
           {{ Number(model.summary.ratings || 0).toLocaleString() }} 条评分 ·
           {{ model.summary.mappedItems }} 部有效映射 · 训练
           {{ (Number(model.summary.trainingMillis || 0) / 1000).toFixed(1) }} 秒
+        </p>
+        <figure
+          v-if="model.status === 'READY' && model.summary.mappedSupport"
+          class="model-support"
+        >
+          <figcaption>
+            训练时每部映射电影的评分人数
+            <span
+              >中位数
+              {{ model.summary.mappedSupport.median.toLocaleString() }} 人</span
+            >
+          </figcaption>
+          <dl>
+            <div v-for="[key, label] in supportBands" :key="key">
+              <dt>{{ label }}</dt>
+              <dd>
+                {{ model.summary.mappedSupport[key].toLocaleString() }} 部
+                <span class="support-track" aria-hidden="true">
+                  <span
+                    :style="{
+                      width: `${(model.summary.mappedSupport[key] / (model.summary.mappedItems || 1)) * 100}%`,
+                    }"
+                  ></span>
+                </span>
+              </dd>
+            </div>
+          </dl>
+        </figure>
+        <p v-else-if="model.status === 'READY'" class="muted small">
+          该版本未记录单片评分人数分布。
         </p>
         <p v-if="model.error" class="form-error">{{ model.error }}</p>
         <div class="editor-actions">

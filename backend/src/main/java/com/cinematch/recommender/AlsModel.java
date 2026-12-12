@@ -23,17 +23,27 @@ public final class AlsModel {
     }
   }
 
-  public record Artifact(String format, Parameters parameters, long[] itemIds, double[][] factors) {
+  public record Artifact(
+      String format, Parameters parameters, long[] itemIds, double[][] factors, int[] ratingCounts) {
+    public Artifact(String format, Parameters parameters, long[] itemIds, double[][] factors) {
+      this(format, parameters, itemIds, factors, null);
+    }
+
     public Artifact {
-      if (!"cinematch.als.v1".equals(format)
+      boolean legacy = "cinematch.als.v1".equals(format);
+      if (!(legacy || "cinematch.als.v2".equals(format))
           || parameters == null
           || itemIds == null
           || factors == null
           || itemIds.length == 0
           || itemIds.length > 10000
-          || itemIds.length != factors.length) throw new IllegalArgumentException("模型文件结构无效");
+          || itemIds.length != factors.length
+          || (legacy ? ratingCounts != null : ratingCounts == null || ratingCounts.length != itemIds.length))
+        throw new IllegalArgumentException("模型文件结构无效");
       Set<Long> ids = new HashSet<>();
       for (int i = 0; i < factors.length; i++) {
+        if (!legacy && (ratingCounts[i] <= 0 || ratingCounts[i] > 100000))
+          throw new IllegalArgumentException("模型电影评分数量无效");
         if (!ids.add(itemIds[i]) || factors[i] == null || factors[i].length != parameters.rank())
           throw new IllegalArgumentException("模型电影或维度重复 / 不匹配");
         for (double v : factors[i])
@@ -75,7 +85,8 @@ public final class AlsModel {
       update(y, byItem, x, p);
       progress.accept(iteration + 1);
     }
-    return new Artifact("cinematch.als.v1", p, items, y);
+    int[] counts = byItem.stream().mapToInt(List::size).toArray();
+    return new Artifact("cinematch.als.v2", p, items, y, counts);
   }
 
   private static Map<Long, Integer> indices(long[] ids) {
@@ -146,6 +157,11 @@ public final class AlsModel {
 
   public boolean contains(long item) {
     return positions.containsKey(item);
+  }
+
+  public int trainingCount(long item) {
+    var position = positions.get(item);
+    return position == null || artifact.ratingCounts() == null ? 0 : artifact.ratingCounts()[position];
   }
 
   public int supported(Map<Long, Double> ratings) {

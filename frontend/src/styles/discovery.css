@@ -186,6 +186,12 @@
 .catalog-section {
   padding-top: 47px;
 }
+.catalog-section .section-heading h2 {
+  overflow-wrap: anywhere;
+}
+.catalog-section .sort-control {
+  flex-shrink: 0;
+}
 .section-heading {
   display: flex;
   align-items: center;

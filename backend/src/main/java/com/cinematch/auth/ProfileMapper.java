@@ -13,6 +13,14 @@ public interface ProfileMapper {
           + " u.id=p.user_id WHERE u.id=#{id}")
   Profile find(long id);
 
+  record Preferences(String preferredGenres, boolean tracking) {}
+
+  @Select(
+      "SELECT COALESCE(p.preferred_genres, '') AS preferred_genres,"
+          + " COALESCE(p.recommendation_tracking, TRUE) AS tracking"
+          + " FROM users u LEFT JOIN user_profiles p ON u.id=p.user_id WHERE u.id=#{id}")
+  Preferences preferences(long id);
+
   @Update("UPDATE users SET display_name=#{name} WHERE id=#{id}")
   void rename(@Param("id") long id, @Param("name") String name);
 

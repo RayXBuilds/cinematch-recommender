@@ -2,7 +2,7 @@
 
 [返回 README](../README.md) · [页面操作步骤](usage.md) · [推荐算法与评估入口](recommendation.md)
 
-本文对应 2026-10-14 的实现。命令默认在仓库根目录、Bash 终端执行；需要切换目录的地方会明确标注。Windows 可使用 WSL。新版使用独立数据库，不连接旧毕业设计的数据库或运行环境。
+本文对应 2026-12-13 的实现。命令默认在仓库根目录、Bash 终端执行；需要切换目录的地方会明确标注。Windows 可使用 WSL。新版使用独立数据库，不连接旧毕业设计的数据库或运行环境。
 
 ## 1. 选择运行方式
 
@@ -131,8 +131,20 @@ unset ADMIN_USERNAME ADMIN_PASSWORD
 | `DATABASE_USERNAME` / `DATABASE_PASSWORD` | H2 默认 `sa` / 空密码；MySQL 使用独立数据库账号 |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | 可选，仅用于首次创建指定管理员 |
 | `COOKIE_SECURE` | 默认 `false`；HTTPS 对外服务设 `true`，本机 HTTP 保持 `false` |
+| `SESSION_JDBC_ENABLED` | 默认 `false`，设为 `true` 时用同一数据库共享登录会话 |
+| `--server.servlet.session.timeout` | 默认 `7d`，两种会话模式共用空闲超时 |
+| `--app.auth.rate-limit.enabled` | 默认 `true`，限制通过 CSRF 校验的登录和注册请求 |
+| `--app.auth.rate-limit.login-per-minute` / `register-per-minute` | 默认每个来源每分钟补充 40 次登录和 20 次注册额度，初始满额 |
+| `--app.performance.min-requests` / `error-percent` | 每个接口默认至少 20 次请求，服务端错误占比达到 5% 告警 |
+| `--app.performance.slow-ms` / `slow-percent` | 默认耗时达到 1,000 毫秒视为慢请求，慢请求占比达到 10% 告警 |
 | `--app.catalog.poster-directory=...` | 默认相对目录 `./.data/catalog-posters`，映射 `/images/catalog/**` |
 | `--app.catalog.import-file=...` | 默认不导入；指定后在启动时执行一次目录事务导入 |
+
+表中 `--` 开头的参数追加在 JAR 命令后。使用 Compose 时，可以在应用服务的 `command` 列表中传入参数。每组参数中第二个名称使用与第一个相同的前缀。
+
+登录、注册的限额按进程、来源地址和操作分别计算，成功或失败都会消耗额度。满额时允许瞬时使用相应次数，此后匀速补充。超限返回 HTTP 429 和以秒计的 `Retry-After`。反向代理环境应确认应用实际看到的客户端地址。未解析真实来源时，多个用户可能共用代理的额度。需要全局限额时应在统一入口协调。
+
+告警按方法和路由模板独立统计最近约 5 分钟的数据。每 10 秒检查一次，可按 `API alert` 搜索日志。告警、恢复或样本不足时记录状态变化，未对接外部通知。过滤器处理的请求不在 MVC 指标内。
 
 数据库和图片的相对路径都以**进程工作目录**为准。`scripts/mvn.sh` 固定进入 `backend/`，本文的 JAR 命令也如此；换了启动目录可能看到一个新建的 18 部电影库，而原数据仍在原位置。服务器建议使用绝对路径，下面的 `/absolute/path` 必须替换为已创建、应用用户可写的真实目录：
 
@@ -231,35 +243,40 @@ docker compose -f compose.yml -f compose.catalog.yml logs --tail=100 app
 
 已有独立 MySQL 服务也可直接供 JAR 使用：将 `DATABASE_URL` 设为 `jdbc:mysql://数据库主机:3306/cinematch?characterEncoding=utf8&connectionTimeZone=UTC`，配置用户名、密码，预先创建独立空库并授予应用用户迁移所需权限，再启动 JAR。不要使用旧项目 schema。H2 与 MySQL 之间目前没有一键数据迁移脚本，切换连接并不会搬迁已有账号、片单和评分。
 
-对外服务需要 HTTPS 入口，将页面、`/api` 和 `/images` 一并转发到应用，并设置 `COOKIE_SECURE=true`。本机 HTTP 开启 Secure Cookie 会导致登录状态无法正常保持。当前使用服务端内存 Session，部署按单实例使用，重启后应重新登录；尚未配置共享会话和多实例部署。
+对外服务需要 HTTPS 入口，将页面、`/api` 和 `/images` 一并转发到应用，并设置 `COOKIE_SECURE=true`。本机 HTTP 开启 Secure Cookie 会导致登录状态无法正常保持。
+
+默认登录会话保存在进程内存中，重启后需重新登录。在多个实例共用 MySQL 时，可为每个实例设置 `SESSION_JDBC_ENABLED=true`，沿用 `JSESSIONID`。所有实例应使用相同版本、数据库和 Cookie 配置。共享模式下，若浏览器还持有有效 Cookie，应用重启后会话仍可使用。H2 文件库仍只允许一个进程使用。
+
+切换会话模式时安排用户重新登录，避免不同模式的实例同时接收流量。停用共享模式不会自动清除旧记录，再次启用前应处理仍有效的旧会话。限制会话表读写权限，恢复备份时按[恢复指南](database-backups.md)处理会话。
 
 ## 9. 备份、更新与回退
 
-**H2：** 先正常停止应用，确认没有其他进程使用同一文件库，再从仓库根目录复制整个数据目录。这样会同时保留数据库和外部海报：
+[数据库定时备份与恢复演练](database-backups.md) 说明了 Compose、独立 MySQL、停机 H2 的操作，以及定时执行、历史归档保留和恢复验证。脚本不会安装定时任务，默认保留所有归档。首次使用请在独立数据库完成恢复演练。
+
+在项目根目录执行以下命令可备份默认 Compose 的 MySQL。导出时不要同时进行结构迁移。使用自定义 Compose 项目名时先设置相同的 `COMPOSE_PROJECT_NAME`。
 
 ```sh
-backup_id="$(date +%Y%m%d-%H%M%S)"
-backup_dir=".cache/backups/${backup_id}"
-mkdir -p "$backup_dir"
-cp -R backend/.data "$backup_dir/data"
-git rev-parse HEAD > "$backup_dir/source-commit.txt"
-git status --short > "$backup_dir/source-status.txt"
+backup="$(python3 scripts/backup_database.py compose --output "$HOME/private/cinematch/compose")" &&
+  python3 scripts/backup_database.py verify "$backup"
 ```
 
-若使用绝对数据目录，应替换 `backend/.data` 为实际位置。`.cache` 内备份只是本机临时保障，还需另存到独立磁盘或备份位置。代码有未提交改动时，提交号不足以还原版本，需同时保留实际运行 JAR 和对应源码。
-
-**MySQL：** 停止应用写入，使用数据库备份工具导出，并同时保存外部海报。默认 Compose 示例（若启用了覆盖文件，后续启动仍需带上它们）：
-
-```sh
-docker compose stop app
-backup_id="$(date +%Y%m%d-%H%M%S)"
-mkdir -p .cache/backups
-docker compose exec -T db sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysqldump -uroot --single-transaction --no-tablespaces --set-gtid-purged=OFF cinematch' > ".cache/backups/mysql-${backup_id}.sql"
-```
-
-确认命令成功并在独立测试数据库验证可恢复后，再将文件当作有效备份。该示例未在当前环境实机执行；失败时不要继续删除卷或覆盖数据库。
+MySQL 归档包含会话表结构，跳过会话行。H2 是停机文件副本，启用 JDBC 会话时需在恢复副本上清空旧会话后再上线。归档未加密，应存入受保护的目录并另存异机副本。外部海报、训练目录、配置、实际运行的 JAR 与对应源码需单独保存。
 
 更新顺序：记录当前版本 → 备份 → 构建新版本 → 停止旧应用 → 使用新运行文件 / 镜像启动 → 检查迁移日志、页面、登录和个人记录。已发布 Flyway 迁移不要改写，结构调整新增 `V...__...sql`。数据库已升级时不能仅换回旧 JAR 就假定兼容；回退应停机，保留失败现场，恢复配套数据库备份和旧版本程序。
+
+从 V7 升级时，先备份数据库。V8 在 H2 和 MySQL 上为现有电影默认开启展示，新增永久删除来源记录表。仅升级后删除且带来源 URL 的电影能自动阻止同一来源再次导入。之后 Flyway 按数据库类型加载迁移文件。
+
+- H2 执行 V9，替换片单状态约束，再跳过 MySQL 专用 V10。
+- MySQL 从 V8 直接执行 [V10](../backend/src/main/resources/db/mysql/V10__catalog_browse_indexes.sql)，新增热度、评分、上映年份三组浏览索引。跳过 H2 专用 V9 属于正常行为。大表升级应预留建索引的磁盘空间和时间，优先在低流量时段执行。样本空间和写入开销见 [验证记录](verification.md#2026-12-13-片库检索与并发读取)。
+- 两种数据库随后都执行 [V11](../backend/src/main/resources/db/migration/V11__catalog_revision.sql) 和 [V12](../backend/src/main/resources/db/migration/V12__training_lease.sql)。升级前等待正在执行的训练结束，停止所有旧版实例并备份数据库。旧版未完成的训练没有租约，新版启动时会将其标记为失败。请勿混跑新旧版本。
+- [V13](../backend/src/main/resources/db/migration/V13__shared_sessions.sql) 在 H2 和 MySQL 创建会话表和属性表，默认内存模式不往这两张表写会话。实测记录见 [运行维护验证](verification.md#2026-12-13-会话限流备份与告警)。
+- [V14](../backend/src/main/resources/db/migration/V14__recommendation_feedback_attribution.sql) 给推荐观察表增加隐藏时间和曝光序号，保留旧数据，不回填历史隐藏。升级前[备份数据库](database-backups.md)，全部实例升级后再训练 v2 模型。新版本读取 v1 模型时沿用原排序，不自动重训。使用 `--app.recommender.sparse-ranking=false` 可关闭少量评分修正。旧程序无法读取 v2 模型，降级前参照[模型维护说明](recommendation-models.md)。
+- [V15](../backend/src/main/resources/db/migration/V15__recommendation_experiment.sql) 为推荐请求增加可空的实验编号、分组，为观察明细增加可空的长尾标记。升级前备份，先让全部实例完成升级。`TAIL_EXPERIMENT` 默认为空。以相同的非空编号重启所有实例可开始一次[长尾对照实验](recommendation-tail-evaluation.md)，清空并重启可停止。该开关不控制模型训练。
+- 样本加权复用 V15 和 v2 模型。试验时设置 `CONFIDENCE_EXPERIMENT=confidence-01`，保留 `TAIL_EXPERIMENT` 为空及 `CONFIDENCE_RANKING=false`。若决定对所有符合条件的用户开启，清空实验编号后设置 `CONFIDENCE_RANKING=true`。两种实验同时开启或样本加权实验与全量开关同时开启会导致启动失败。所有实例保持相同配置。回退时清空两个实验编号，设置 `CONFIDENCE_RANKING=false` 并重启。详见[实验说明](recommendation-confidence-evaluation.md)。
+
+实例默认每 5 秒检查一次 `catalog_revision`。可用 `--app.catalog.revision-poll-ms=5000` 调整间隔，单位为毫秒。通过管理接口保存后本机立即清缓存，其余实例在下一次成功检查后更新。直接执行电影表 SQL 不会自动递增版本。使用启动参数训练时，只在执行训练的实例上设置，完成后移除。详见 [训练操作指南](recommendation-models.md) 和 [双实例验证](verification.md#2026-12-13-推荐召回与跨实例协调)。
+
+升级后核对三种排序和关键词结果。用测试账号依次保存想看和评分，重新打开详情与片单核对短评和看过状态。
 
 ## 10. 常见问题
 
@@ -272,6 +289,7 @@ docker compose exec -T db sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysqldump
 | 5173 的扩充海报加载失败 | 检查后端是否启动、`CINEMATCH_API_TARGET` 是否正确，以及海报文件是否存在 |
 | 8080 海报 404 | 检查 `poster-directory`、文件是否存在；容器检查海报卷是否仍挂载 |
 | 注册 / 保存返回 403 | 过期会话会清理私人状态并弹出登录，重新登录后主动重试；手工请求须先获取会话 CSRF token 并携带 Cookie 和 `X-XSRF-TOKEN` |
+| 登录或注册返回 429 | 按 `Retry-After` 指定的秒数等待，若多人同时受限，检查代理后的来源地址与每个进程的限额 |
 | 登录后立即变成游客 | HTTP 本地运行确认 `COOKIE_SECURE=false`；固定使用同一个主机名，勿混用 localhost 与 127.0.0.1 |
 | 管理员未创建 | 检查账号格式、密码字节数、环境变量是否传入；同名账号已存在时不会自动提权或改密码 |
 | Compose 新密码无效 | `.env` 初始化密码只作用于新数据库；已有卷需要显式修改 MySQL 账号密码 |
@@ -313,7 +331,7 @@ bash scripts/mvn.sh -Dcinematch.mysql=true verify
 
 它对 H2 与真实 MySQL 运行相同 HTTP 契约，包括全部 Flyway 迁移、权限、分页、合集、观察及事务回滚。没有这个参数时 MySQL 契约跳过，不代表已经验证 MySQL。CI 另外执行 `scripts/verify_container.py`，对实际 Compose 镜像检查深层路由、健康状态、海报挂载，并重启数据库及应用检查用户、评分和合集持久化；该脚本写入测试账号，专供隔离验收环境，不要指向个人数据服务。
 
-`GET /api/health` 执行轻量数据库连通检查，成功为 `200 {"status":"UP"}`，不可用为 503。它不返回连接串或异常详情。当前仍为单实例内存会话，重启后重新登录即可读取持久化记录。
+`GET /api/health` 执行轻量数据库连通检查，成功为 `200 {"status":"UP"}`，不可用为 503。它不返回连接串或异常详情。
 
 ## 推荐模型训练与升级
 

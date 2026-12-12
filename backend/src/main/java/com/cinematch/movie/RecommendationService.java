@@ -2,7 +2,7 @@ package com.cinematch.movie;
 
 import com.cinematch.library.LibraryMapper;
 import java.util.*;
-import java.util.stream.Collectors;
+import java.util.function.Function;
 import org.springframework.stereotype.Service;
 
 /** Bounded content / neighbor hybrid, with an explicit cold-start fallback. */
@@ -28,9 +28,34 @@ public class RecommendationService {
     }
   }
 
-  private record Scored(Movie movie, double score, String reason, boolean exploration) {}
+  private final RecommendationFeatures features = new RecommendationFeatures();
 
-  private record Neighbor(Map<Long, Integer> ratings, double mean, double similarity) {}
+  record Scores(
+      Map<Long, Double> collaborative,
+      Map<Long, Double> predictions,
+      double modelWeight,
+      Map<Long, Double> adjustments,
+      boolean boostTail) {}
+
+  int headThreshold(List<Movie> candidates) {
+    return features.catalog(candidates).headThreshold();
+  }
+
+  private record Scored(
+      Movie movie,
+      double score,
+      RecommendationFeatures.Terms terms,
+      double content,
+      double neighbor,
+      boolean modelReason,
+      Map<String, Double> vector,
+      int index) {
+    boolean withinDirectorLimit(Map<String, Integer> selected) {
+      for (String director : terms.directors())
+        if (selected.getOrDefault(director, 0) >= 2) return false;
+      return true;
+    }
+  }
 
   public List<Pick> rank(
       List<Movie> candidates,
@@ -100,6 +125,21 @@ public class RecommendationService {
       Options options,
       Map<Long, Double> modelPredictions,
       double modelWeight) {
+    return rankWithScores(
+        candidates, saved, entries, reviews, preferredGenres, hidden, options,
+        new Scores(NeighborService.score(reviews, peers), modelPredictions, modelWeight, Map.of(), false));
+  }
+
+  List<Pick> rankWithScores(
+      List<Movie> candidates,
+      List<Movie> saved,
+      List<LibraryMapper.Entry> entries,
+      List<LibraryMapper.Review> reviews,
+      List<String> preferredGenres,
+      Set<Long> hidden,
+      Options options,
+      Scores scores) {
+    double modelWeight = scores.modelWeight();
     if (!Double.isFinite(modelWeight) || modelWeight < 0 || modelWeight > 10)
       throw new IllegalArgumentException("Invalid model weight");
     Map<Long, Integer> ratings = new HashMap<>();
@@ -110,11 +150,8 @@ public class RecommendationService {
     excluded.addAll(statuses.keySet());
     excluded.addAll(ratings.keySet());
     excluded.addAll(options.skipped());
-    // Use the same feature space for candidates and interaction records outside the candidate cap.
-    Map<Long, Movie> catalog = new LinkedHashMap<>();
-    candidates.forEach(m -> catalog.put(m.id(), m));
-    saved.forEach(m -> catalog.put(m.id(), m));
-    Map<Long, Map<String, Double>> vectors = featureVectors(catalog.values());
+    var catalog = features.catalog(candidates);
+    var space = catalog.space().withHistory(saved);
     Map<String, Double> positive = new HashMap<>(),
         negative = new HashMap<>(),
         genreAffinity = new HashMap<>(),
@@ -125,233 +162,172 @@ public class RecommendationService {
           stars != null ? (stars - 3) : "WATCHLIST".equals(statuses.get(m.id())) ? .45 : .1;
       if (weight == 0) continue;
       var target = weight > 0 ? positive : negative;
-      vectors.get(m.id()).forEach((f, v) -> target.merge(f, Math.abs(weight) * v, Double::sum));
-      tokens(m.genres()).forEach(g -> genreAffinity.merge(g, weight, Double::sum));
-      tokens(m.director()).forEach(d -> directorAffinity.merge(d, weight, Double::sum));
+      space.vectors().get(m.id()).forEach((f, v) -> target.merge(f, Math.abs(weight) * v, Double::sum));
+      var terms = space.terms().get(m.id());
+      terms.genres().forEach(g -> genreAffinity.merge(g, weight, Double::sum));
+      terms.directors().forEach(d -> directorAffinity.merge(d, weight, Double::sum));
     }
     for (String g : options.genres().isEmpty() ? preferredGenres : options.genres()) {
       positive.merge("g:" + g, 1.25, Double::sum);
       genreAffinity.merge(g, 1.25, Double::sum);
     }
-    normalize(positive);
-    normalize(negative);
-    Map<Long, Double> collaborative = collaborative(ratings, peers);
-    int[] popularity = candidates.stream().mapToInt(Movie::ratingCount).sorted().toArray();
-    int headThreshold =
-        popularity.length == 0
-            ? 0
-            : popularity[Math.min(popularity.length - 1, (int) (popularity.length * .8))];
-    int maxPopularity = popularity.length == 0 ? 1 : Math.max(1, popularity[popularity.length - 1]);
-    List<Scored> remaining = new ArrayList<>();
+    RecommendationFeatures.normalize(positive);
+    RecommendationFeatures.normalize(negative);
+    // An explicit genre with no viewing history is a starting point, not a strong taste model.
+    boolean contextualColdStart =
+        ratings.isEmpty() && statuses.isEmpty() && !options.genres().isEmpty();
+    List<Scored> remaining = new ArrayList<>(candidates.size());
     for (Movie m : candidates) {
       if (excluded.contains(m.id())) continue;
       if (options.maxRuntime() > 0 && (m.runtime() <= 0 || m.runtime() > options.maxRuntime()))
         continue;
-      if (!options.genres().isEmpty() && Collections.disjoint(tokens(m.genres()), options.genres()))
+      var terms = catalog.space().terms().get(m.id());
+      if (!options.genres().isEmpty() && Collections.disjoint(terms.genres(), options.genres()))
         continue;
-      Map<String, Double> vector = vectors.get(m.id());
+      Map<String, Double> vector = space.vectors().get(m.id());
       double content = dot(vector, positive) - .8 * dot(vector, negative);
-      double neighbor = collaborative.getOrDefault(m.id(), 0.0);
+      double neighbor = scores.collaborative().getOrDefault(m.id(), 0.0);
       double quality =
           (m.rating() * Math.max(0, m.ratingCount()) + 7.5 * 1000)
               / (Math.max(0, m.ratingCount()) + 1000.0)
               / 10;
-      // An explicit genre with no viewing history is a starting point, not a strong taste model.
-      boolean contextualColdStart =
-          ratings.isEmpty() && statuses.isEmpty() && !options.genres().isEmpty();
       double score =
           contextualColdStart
               ? .85 * quality + .15 * content
               : .30 * quality + .70 * content + .65 * neighbor;
-      Double prediction = modelPredictions.get(m.id());
-      if (prediction != null) score += modelWeight * (prediction - 3) / 2;
-      String genre =
-          tokens(m.genres()).stream()
-              .filter(g -> genreAffinity.getOrDefault(g, 0.0) > 0)
-              .sorted(
-                  Comparator.<String>comparingDouble(g -> genreAffinity.get(g))
-                      .reversed()
-                      .thenComparing(g -> g))
-              .findFirst()
-              .orElse(null);
-      String director =
-          tokens(m.director()).stream()
-              .filter(d -> directorAffinity.getOrDefault(d, 0.0) > 0)
-              .findFirst()
-              .orElse(null);
-      String reason =
-          neighbor > .15
-              ? "与你评分相近的影迷也喜欢"
-              : genre != null && content > 0
-                  ? "因为你偏爱" + genre + "电影"
-                  : director != null && content > 0
-                      ? "延续你喜欢的导演：" + director
-                      : negative.isEmpty() ? "从值得一看的电影开始" : "换一种故事，也许更合你意";
-      if (modelWeight > 0 && prediction != null && prediction >= 3.5) reason = "根据你的评分，协同模型发现了这部电影";
-      remaining.add(new Scored(m, score, reason, false));
+      Double prediction = scores.predictions().get(m.id());
+      if (prediction != null) {
+        score += modelWeight * (prediction - 3) / 2;
+        score += scores.adjustments().getOrDefault(m.id(), 0.0);
+      }
+      boolean modelReason = modelWeight > 0 && prediction != null && prediction >= 3.5;
+      remaining.add(
+          new Scored(m, score, terms, content, neighbor, modelReason, vector, remaining.size()));
     }
-    List<Scored> selected = new ArrayList<>();
-    Map<String, Integer> selectedDirectors = new HashMap<>();
-    // MMR-style reranking: retain relevance while avoiding a wall of nearly identical films.
-    while (selected.size() < 12 && !remaining.isEmpty()) {
-      Scored best = null;
-      double bestScore = Double.NEGATIVE_INFINITY;
-      // Prefer at most two films per credited director; relax only when alternatives run out.
-      var eligible =
-          remaining.stream()
-              .filter(
-                  item ->
-                      tokens(item.movie.director()).stream()
-                          .noneMatch(d -> selectedDirectors.getOrDefault(d, 0) >= 2))
-              .toList();
-      if (eligible.isEmpty()) eligible = remaining;
-      boolean explorationSlot =
-          options.explore()
-              ? selected.size() % 2 == 1
-              : options.discoverySlots() == 2 && (selected.size() == 5 || selected.size() == 10);
-      boolean exploring = false;
-      if (explorationSlot) {
-        double bestRelevance = eligible.stream().mapToDouble(Scored::score).max().orElse(0);
-        var tail =
-            eligible.stream()
-                .filter(
-                    item ->
-                        item.movie.ratingCount() < headThreshold
-                            && item.movie.ratingCount() >= 20
-                            && item.movie.rating() >= 7.0
-                            && item.score >= bestRelevance - (options.explore() ? .35 : .18))
-                .toList();
-        if (!tail.isEmpty()) {
-          eligible = tail;
-          exploring = true;
+    var ranking = new Reranker(remaining, catalog.headThreshold(), catalog.maxPopularity());
+    return ranking.select(
+        options, scores.boostTail(), item -> reason(item, genreAffinity, directorAffinity, negative.isEmpty()));
+  }
+
+  private static String reason(
+      Scored item,
+      Map<String, Double> genreAffinity,
+      Map<String, Double> directorAffinity,
+      boolean noDislikes) {
+    if (item.modelReason) return "根据你的评分，协同模型发现了这部电影";
+    if (item.neighbor > .15) return "与你评分相近的影迷也喜欢";
+    if (item.content > 0) {
+      var terms = item.terms;
+      // Terms are sorted. Keep the first genre on ties and the first matching director.
+      String best = null;
+      double highest = 0;
+      for (String genre : terms.genres()) {
+        double affinity = genreAffinity.getOrDefault(genre, 0.0);
+        if (affinity > highest) {
+          best = genre;
+          highest = affinity;
         }
       }
-      for (Scored item : eligible) {
-        double similarity = 0;
-        for (Scored chosen : selected)
-          similarity =
-              Math.max(
-                  similarity, dot(vectors.get(item.movie.id()), vectors.get(chosen.movie.id())));
-        double adjusted = item.score - .08 * similarity;
-        if (exploring)
-          adjusted +=
-              .08
-                  * (1
-                      - Math.log1p(Math.max(0, item.movie.ratingCount()))
-                          / Math.log1p(maxPopularity));
-        if (best == null
-            || adjusted > bestScore
-            || (adjusted == bestScore && item.movie.id() < best.movie.id())) {
-          best = item;
+      if (best != null) return "因为你偏爱" + best + "电影";
+      for (String director : terms.directors())
+        if (directorAffinity.getOrDefault(director, 0.0) > 0) return "延续你喜欢的导演：" + director;
+    }
+    return noDislikes ? "从值得一看的电影开始" : "换一种故事，也许更合你意";
+  }
+
+  /** Per-request MMR search. Similarity penalties only grow as more films are selected. */
+  private static final class Reranker {
+    private static final double MAX_BONUS = .08;
+    private static final double SIMILARITY_WEIGHT = .08;
+    private final List<Scored> remaining;
+    private final int headThreshold;
+    private final double logPopularity;
+    private final List<Scored> selected = new ArrayList<>(12);
+    private final Map<String, Integer> directors = new HashMap<>();
+    private final double[] maxSimilarity;
+    private final int[] compared;
+
+    Reranker(List<Scored> remaining, int headThreshold, int maxPopularity) {
+      remaining.sort(
+          Comparator.comparingDouble(Scored::score)
+              .reversed()
+              .thenComparingLong(item -> item.movie.id()));
+      this.remaining = remaining;
+      this.headThreshold = headThreshold;
+      logPopularity = Math.log1p(maxPopularity);
+      maxSimilarity = new double[remaining.size()];
+      compared = new int[remaining.size()];
+    }
+
+    List<Pick> select(Options options, boolean boostTail, Function<Scored, String> reason) {
+      List<Pick> picks = new ArrayList<>(12);
+      while (picks.size() < 12 && !remaining.isEmpty()) {
+        int slot = picks.size();
+        boolean explorationSlot =
+            options.explore()
+                ? slot % 2 == 1
+                : options.discoverySlots() == 2 && (slot == 5 || slot == 10);
+        // The first eligible film has the highest relevance. Relax only if none qualify.
+        int first = 0;
+        while (first < remaining.size() && !remaining.get(first).withinDirectorLimit(directors))
+          first++;
+        boolean relax = first == remaining.size();
+        if (relax) first = 0;
+        int winner = -1;
+        if (explorationSlot) {
+          double minScore = remaining.get(first).score - (options.explore() ? .35 : .18);
+          winner = findBest(first, relax, true, minScore, MAX_BONUS);
+        }
+        boolean exploring = winner >= 0;
+        if (!exploring) {
+          // Preserve the first eleven choices and cap the last position's relevance trade-off.
+          double bonus = boostTail && slot == 11 ? RankingPolicy.TAIL_BONUS : 0;
+          winner = findBest(first, relax, false, Double.NEGATIVE_INFINITY, bonus);
+        }
+        Scored item = remaining.remove(winner);
+        item.terms.directors().forEach(d -> directors.merge(d, 1, Integer::sum));
+        selected.add(item);
+        picks.add(new Pick(item.movie, reason.apply(item), exploring));
+      }
+      return List.copyOf(picks);
+    }
+
+    private int findBest(int first, boolean relax, boolean explore, double minScore, double maxBonus) {
+      int winner = -1;
+      double bestScore = Double.NEGATIVE_INFINITY;
+      for (int i = first; i < remaining.size(); i++) {
+        var item = remaining.get(i);
+        // No later film can exceed this bound. Equality can still win on movie ID.
+        if (item.score < minScore || item.score + maxBonus < bestScore) break;
+        if (!relax && !item.withinDirectorLimit(directors)) continue;
+        double bonus = 0;
+        if (maxBonus > 0) {
+          if (RankingPolicy.isTail(item.movie, headThreshold)) {
+            bonus = explore ? maxBonus * (1 - Math.log1p(item.movie.ratingCount()) / logPopularity)
+                            : maxBonus;
+          } else if (explore) continue;
+        }
+        int k = item.index;
+        double adjusted = item.score - SIMILARITY_WEIGHT * maxSimilarity[k] + bonus;
+        // Catch up only while this film can still win. Ineligible films may re-enter later.
+        boolean winsTie = winner < 0 || item.movie.id() < remaining.get(winner).movie.id();
+        while ((adjusted > bestScore || (adjusted == bestScore && winsTie))
+            && compared[k] < selected.size()) {
+          var prior = selected.get(compared[k]++);
+          maxSimilarity[k] = Math.max(maxSimilarity[k], dot(item.vector, prior.vector));
+          adjusted = item.score - SIMILARITY_WEIGHT * maxSimilarity[k] + bonus;
+        }
+        if (winner < 0 || adjusted > bestScore || (adjusted == bestScore && winsTie)) {
+          winner = i;
           bestScore = adjusted;
         }
       }
-      tokens(best.movie.director()).forEach(d -> selectedDirectors.merge(d, 1, Integer::sum));
-      remaining.remove(best);
-      selected.add(new Scored(best.movie, best.score, best.reason, exploring));
+      return winner;
     }
-    return selected.stream().map(s -> new Pick(s.movie, s.reason, s.exploration)).toList();
-  }
-
-  private Map<Long, Double> collaborative(
-      Map<Long, Integer> own, List<LibraryMapper.Signal> signals) {
-    if (own.size() < 3 || signals.isEmpty()) return Map.of();
-    Map<Long, Map<Long, Integer>> peers = new HashMap<>();
-    signals.forEach(
-        s -> peers.computeIfAbsent(s.userId(), id -> new HashMap<>()).put(s.movieId(), s.stars()));
-    List<Neighbor> neighbors = new ArrayList<>();
-    for (var peer : peers.values()) {
-      List<Long> common = own.keySet().stream().filter(peer::containsKey).toList();
-      if (common.size() < 3) continue;
-      double a = common.stream().mapToDouble(own::get).average().orElse(3);
-      double b = common.stream().mapToDouble(peer::get).average().orElse(3);
-      double product = 0, left = 0, right = 0;
-      for (long id : common) {
-        double x = own.get(id) - a, y = peer.get(id) - b;
-        product += x * y;
-        left += x * x;
-        right += y * y;
-      }
-      if (left == 0 || right == 0) continue;
-      double similarity = product / Math.sqrt(left * right) * common.size() / (common.size() + 8.0);
-      if (similarity <= .05) continue;
-      neighbors.add(
-          new Neighbor(
-              peer,
-              peer.values().stream().mapToDouble(Integer::doubleValue).average().orElse(3),
-              similarity));
-    }
-    neighbors.sort(
-        Comparator.comparingDouble(Neighbor::similarity)
-            .reversed()
-            .thenComparing(n -> n.ratings.keySet().stream().min(Long::compareTo).orElse(0L)));
-    Map<Long, Double> sums = new HashMap<>(), weights = new HashMap<>();
-    Map<Long, Integer> counts = new HashMap<>();
-    neighbors.stream()
-        .limit(40)
-        .forEach(
-            n ->
-                n.ratings.forEach(
-                    (id, stars) -> {
-                      sums.merge(id, n.similarity * (stars - n.mean), Double::sum);
-                      weights.merge(id, n.similarity, Double::sum);
-                      counts.merge(id, 1, Integer::sum);
-                    }));
-    Map<Long, Double> result = new HashMap<>();
-    sums.forEach(
-        (id, sum) -> {
-          if (counts.get(id) >= 2)
-            result.put(id, Math.max(-1, Math.min(1, sum / (weights.get(id) + 1.5))));
-        });
-    return result;
-  }
-
-  private record FeatureSnapshot(List<Movie> movies, Map<Long, Map<String, Double>> vectors) {}
-
-  private FeatureSnapshot featureSnapshot;
-
-  // Keep one immutable feature space; changed metadata or off-cap history replaces it.
-  private synchronized Map<Long, Map<String, Double>> featureVectors(Collection<Movie> input) {
-    List<Movie> key = input.stream().sorted(Comparator.comparingLong(Movie::id)).toList();
-    if (featureSnapshot != null && featureSnapshot.movies().equals(key))
-      return featureSnapshot.vectors();
-    Map<String, Integer> counts = new HashMap<>();
-    key.forEach(m -> tokens(m.genres()).forEach(g -> counts.merge(g, 1, Integer::sum)));
-    Map<Long, Map<String, Double>> vectors = new HashMap<>();
-    key.forEach(m -> vectors.put(m.id(), Map.copyOf(features(m, counts, key.size()))));
-    featureSnapshot = new FeatureSnapshot(key, Map.copyOf(vectors));
-    return featureSnapshot.vectors();
-  }
-
-  private Map<String, Double> features(Movie m, Map<String, Integer> counts, int size) {
-    Map<String, Double> values = new HashMap<>();
-    tokens(m.genres())
-        .forEach(
-            g ->
-                values.put(
-                    "g:" + g,
-                    1 + Math.log((size + 1.0) / (counts.getOrDefault(g, 0) + 1.0)) * .35));
-    tokens(m.director()).forEach(d -> values.put("d:" + d, .85));
-    tokens(m.country()).forEach(c -> values.put("c:" + c, .15));
-    if (m.releaseYear() > 0) values.put("y:" + (m.releaseYear() / 10), .2);
-    normalize(values);
-    return values;
-  }
-
-  private static Set<String> tokens(String value) {
-    if (value == null || value.isBlank()) return Set.of();
-    return Arrays.stream(value.split("[,/、|]"))
-        .map(String::strip)
-        .filter(s -> !s.isBlank())
-        .collect(Collectors.toCollection(TreeSet::new));
-  }
-
-  private static void normalize(Map<String, Double> vector) {
-    double norm = Math.sqrt(vector.values().stream().mapToDouble(v -> v * v).sum());
-    if (norm > 0) vector.replaceAll((key, value) -> value / norm);
   }
 
   private static double dot(Map<String, Double> a, Map<String, Double> b) {
+    if (a.isEmpty() || b.isEmpty()) return 0;
     return a.entrySet().stream()
         .mapToDouble(e -> e.getValue() * b.getOrDefault(e.getKey(), 0.0))
         .sum();

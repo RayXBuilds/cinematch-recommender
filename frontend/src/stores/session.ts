@@ -49,7 +49,9 @@ export async function loadSession() {
     if (user.value?.id !== session.user?.id) clearIdentity();
     user.value = session.user;
     setCsrf(session.csrfToken);
-    await Promise.all(resources.map((resource) => resource.load()));
+    // A resource can fail independently. Its own store handles recovery.
+    // Actual session expiry still clears identity via onAuthenticationFailure.
+    await Promise.allSettled(resources.map((resource) => resource.load()));
   } catch (error) {
     if (current !== request || (error as Error).name === "AbortError") return;
     clearIdentity();

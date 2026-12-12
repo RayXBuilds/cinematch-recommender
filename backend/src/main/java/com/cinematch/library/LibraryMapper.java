@@ -21,6 +21,12 @@ public interface LibraryMapper {
       "SELECT movie_id, stars, body FROM reviews WHERE user_id=#{userId} ORDER BY updated_at DESC")
   List<Review> reviews(long userId);
 
+  // Keep the legacy state payload shape without fetching review text for cards or ranking.
+  @Select(
+      "SELECT movie_id, stars, '' AS body FROM reviews WHERE user_id=#{userId}"
+          + " ORDER BY updated_at DESC, movie_id DESC")
+  List<Review> ratingSummaries(long userId);
+
   @Select(
       "SELECT u.display_name, r.stars, r.body FROM reviews r JOIN users u ON u.id=r.user_id WHERE"
           + " movie_id=#{movieId} AND r.body != '' ORDER BY r.updated_at DESC LIMIT 20")
@@ -62,15 +68,6 @@ public interface LibraryMapper {
 
   @Delete("DELETE FROM reviews WHERE user_id=#{userId} AND movie_id=#{movieId}")
   void removeReview(@Param("userId") long userId, @Param("movieId") long movieId);
-
-  // Only peers sharing at least two ratings are useful; bound the work for a personal project.
-  @Select(
-      "SELECT r.user_id, r.movie_id, r.stars FROM reviews r JOIN (SELECT peer.user_id FROM reviews"
-          + " own JOIN reviews peer ON own.movie_id=peer.movie_id AND own.user_id != peer.user_id"
-          + " WHERE own.user_id=#{userId} GROUP BY peer.user_id HAVING COUNT(*) >= 2 ORDER BY"
-          + " COUNT(*) DESC, peer.user_id LIMIT 200) neighbors ON r.user_id=neighbors.user_id ORDER"
-          + " BY r.user_id, r.movie_id LIMIT 50000")
-  List<Signal> neighborRatings(long userId);
 
   record Signal(long userId, long movieId, int stars) {}
 

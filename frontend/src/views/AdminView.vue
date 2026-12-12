@@ -7,10 +7,12 @@ import Icon from "../components/Icon.vue";
 import TopicEditor from "../components/TopicEditor.vue";
 import ModelManager from "../components/ModelManager.vue";
 import RecommendationMetrics from "../components/RecommendationMetrics.vue";
+import ApiPerformance from "../components/ApiPerformance.vue";
 const stats = ref<Record<string, number>>({}),
   movies = ref<Movie[]>([]),
   users = ref<Record<string, unknown>[]>([]);
 const q = ref(""),
+  unlisted = ref(false),
   page = ref(1),
   total = ref(0),
   tab = ref("movies"),
@@ -20,7 +22,9 @@ const q = ref(""),
   saving = ref(false);
 const dialog = ref<HTMLDialogElement>(),
   editingId = ref<number | null>(null),
-  deleting = ref<number | null>(null);
+  deleteDialog = ref<HTMLDialogElement>(),
+  pendingDelete = ref<Movie | null>(null),
+  changing = ref(false);
 const defaults = () => ({
   title: "",
   originalTitle: "",
@@ -46,16 +50,21 @@ async function load() {
     movies.value = [];
     users.value = [];
     dialog.value?.close();
+    deleteDialog.value?.close();
+    pendingDelete.value = null;
     return;
   }
   const id = ++requestId;
   busy.value = true;
   error.value = "";
   try {
+    const query = new URLSearchParams({ q: q.value, page: String(page.value) });
     const [s, result, u] = await Promise.all([
       api<Record<string, number>>("/admin/stats"),
       api<MoviePage>(
-        `/movies?${new URLSearchParams({ q: q.value, page: String(page.value), size: "12", sort: "recent" })}`,
+        unlisted.value
+          ? `/admin/movies/unlisted?${query}`
+          : `/movies?${query}&size=12&sort=recent`,
       ),
       api<Record<string, unknown>[]>("/admin/users"),
     ]);
@@ -64,6 +73,8 @@ async function load() {
       movies.value = result.items;
       total.value = result.total;
       users.value = u;
+      if (page.value > 1 && page.value > pages.value)
+        page.value = Math.max(1, pages.value);
     }
   } catch (e) {
     if (id === requestId) error.value = (e as Error).message;
@@ -71,7 +82,14 @@ async function load() {
     if (id === requestId) busy.value = false;
   }
 }
-watch([user, page], load, { immediate: true });
+watch([user, page, unlisted], load, { immediate: true });
+function switchList(hidden: boolean) {
+  if (unlisted.value === hidden) return;
+  page.value = 1;
+  movies.value = [];
+  total.value = 0;
+  unlisted.value = hidden;
+}
 function search() {
   if (page.value === 1) load();
   else page.value = 1;
@@ -109,17 +127,43 @@ async function save() {
     saving.value = false;
   }
 }
-async function remove(movie: Movie) {
-  deleting.value = movie.id;
+async function changeVisibility(movie: Movie) {
+  if (changing.value) return;
+  changing.value = true;
+  try {
+    const result = await api<{ message: string }>(
+      `/admin/movies/${movie.id}/visibility`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ listed: unlisted.value }),
+      },
+    );
+    notify(result.message);
+    await load();
+  } catch (e) {
+    notify((e as Error).message);
+  } finally {
+    changing.value = false;
+  }
+}
+function confirmDelete(movie: Movie) {
+  pendingDelete.value = movie;
+  deleteDialog.value?.showModal();
+}
+async function remove() {
+  const movie = pendingDelete.value;
+  if (!movie || changing.value) return;
+  changing.value = true;
   try {
     await api(`/admin/movies/${movie.id}`, { method: "DELETE" });
-    notify("电影已删除");
+    deleteDialog.value?.close();
+    notify("电影已永久删除");
     await loadLibrary();
     await load();
   } catch (e) {
     notify((e as Error).message);
   } finally {
-    deleting.value = null;
+    changing.value = false;
   }
 }
 </script>
@@ -185,7 +229,12 @@ async function remove(movie: Movie) {
             :class="{ active: tab === 'models' }"
             @click="tab = 'models'"
           >
-            推荐模型
+            推荐模型</button
+          ><button
+            :class="{ active: tab === 'performance' }"
+            @click="tab = 'performance'"
+          >
+            接口性能
           </button>
         </div>
         <form
@@ -195,6 +244,7 @@ async function remove(movie: Movie) {
         >
           <Icon name="Search" :size="16" /><input
             v-model="q"
+            maxlength="100"
             placeholder="搜索电影或导演"
             aria-label="管理片库搜索"
           /><button class="text-link" aria-label="执行管理搜索">搜索</button>
@@ -205,7 +255,29 @@ async function remove(movie: Movie) {
       </p>
       <ModelManager v-if="tab === 'models'" />
       <TopicEditor v-if="tab === 'topics'" />
-      <RecommendationMetrics v-if="tab === 'metrics'" />
+      <RecommendationMetrics v-if="tab === 'metrics'" :key="user.id" />
+      <ApiPerformance v-if="tab === 'performance'" :key="user.id" />
+      <div v-if="tab === 'movies'" class="visibility-filter">
+        <div class="genre-tabs" role="group" aria-label="电影展示范围">
+          <button
+            :aria-pressed="!unlisted"
+            :class="{ active: !unlisted }"
+            @click="switchList(false)"
+          >
+            展示中
+          </button>
+          <button
+            :aria-pressed="unlisted"
+            :class="{ active: unlisted }"
+            @click="switchList(true)"
+          >
+            已隐藏
+          </button>
+        </div>
+        <span class="muted small"
+          >隐藏后不在发现、搜索和推荐中展示，片单、评分和详情链接保留。</span
+        >
+      </div>
       <div v-if="tab === 'movies'" class="table-scroll" :aria-busy="busy">
         <table>
           <thead>
@@ -242,24 +314,23 @@ async function remove(movie: Movie) {
                   >
                     <Icon name="Pencil" :size="17" />
                   </button>
-                  <details class="delete-confirm">
-                    <summary
-                      class="icon-button"
-                      :aria-label="`删除${movie.title}`"
-                    >
-                      <Icon name="Trash2" :size="17" />
-                    </summary>
-                    <div>
-                      <p>删除《{{ movie.title }}》及关联的片单、评分？</p>
-                      <button
-                        class="button danger"
-                        :disabled="deleting === movie.id"
-                        @click="remove(movie)"
-                      >
-                        确认删除
-                      </button>
-                    </div>
-                  </details>
+                  <button
+                    class="text-link"
+                    :disabled="changing || busy"
+                    :aria-label="`${unlisted ? '恢复展示' : '隐藏'}《${movie.title}》`"
+                    @click="changeVisibility(movie)"
+                  >
+                    {{ unlisted ? "恢复展示" : "隐藏" }}
+                  </button>
+                  <button
+                    v-if="unlisted"
+                    class="icon-button"
+                    :disabled="changing || busy"
+                    :aria-label="`永久删除《${movie.title}》`"
+                    @click="confirmDelete(movie)"
+                  >
+                    <Icon name="Trash2" :size="17" />
+                  </button>
                 </div>
               </td>
             </tr>
@@ -312,6 +383,32 @@ async function remove(movie: Movie) {
         </div>
       </div>
     </template>
+    <dialog
+      ref="deleteDialog"
+      aria-labelledby="delete-title"
+      @close="pendingDelete = null"
+    >
+      <div class="dialog-inner">
+        <h2 id="delete-title">永久删除《{{ pendingDelete?.title }}》？</h2>
+        <p>
+          这会删除所有用户与该电影关联的片单记录、评分、短评和反馈，无法撤销。
+        </p>
+        <p v-if="pendingDelete?.sourceUrl">下次导入时也会跳过该来源。</p>
+        <div class="table-actions">
+          <button
+            class="button secondary"
+            autofocus
+            :disabled="changing"
+            @click="deleteDialog?.close()"
+          >
+            取消
+          </button>
+          <button class="button danger" :disabled="changing" @click="remove">
+            确认永久删除
+          </button>
+        </div>
+      </div>
+    </dialog>
     <dialog ref="dialog" class="edit-dialog">
       <div class="dialog-inner">
         <div class="section-heading">

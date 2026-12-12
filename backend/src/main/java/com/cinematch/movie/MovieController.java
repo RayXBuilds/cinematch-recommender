@@ -1,6 +1,6 @@
 package com.cinematch.movie;
 
-import com.cinematch.auth.ProfileController;
+import com.cinematch.catalog.MovieGenres;
 import java.util.*;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
@@ -11,14 +11,16 @@ import org.springframework.web.server.ResponseStatusException;
 public class MovieController {
   private final MovieMapper movies;
   private final CatalogCache catalog;
+  private final MovieSearch search;
 
-  public MovieController(MovieMapper movies, CatalogCache catalog) {
+  public MovieController(MovieMapper movies, CatalogCache catalog, MovieSearch search) {
     this.movies = movies;
     this.catalog = catalog;
+    this.search = search;
   }
 
   @GetMapping
-  public Page search(
+  public MovieSearch.Page search(
       @RequestParam(defaultValue = "") String q,
       @RequestParam(defaultValue = "") String genre,
       @RequestParam(defaultValue = "popular") String sort,
@@ -32,24 +34,19 @@ public class MovieController {
         || size < 1
         || size > 48
         || q.length() > 100
-        || (!genre.isEmpty() && !ProfileController.GENRES.contains(genre))
+        || (!genre.isEmpty() && !MovieGenres.ALL.contains(genre))
         || !Set.of("popular", "rating", "recent").contains(sort)
         || (yearFrom != 0 && (yearFrom < 1888 || yearFrom > 2100))
         || (yearTo != 0 && (yearTo < 1888 || yearTo > 2100))
         || (yearFrom > 0 && yearTo > 0 && yearFrom > yearTo)
         || !Set.of(0, 90, 120, 180).contains(maxRuntime))
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "筛选条件不正确");
-    return new Page(
-        movies.searchFiltered(
-            q.strip(), genre, sort, size, (page - 1) * size, yearFrom, yearTo, maxRuntime),
-        movies.countFiltered(q.strip(), genre, yearFrom, yearTo, maxRuntime),
-        page,
-        size);
+    return search.search(new MovieSearch.Query(q, genre, sort, page, size, yearFrom, yearTo, maxRuntime));
   }
 
   @GetMapping("/featured")
   public List<Movie> featured() {
-    return movies.featured();
+    return catalog.featured();
   }
 
   @GetMapping("/{id}")
@@ -60,17 +57,7 @@ public class MovieController {
   @GetMapping("/{id}/related")
   public List<Movie> related(@PathVariable long id) {
     var movie = require(movies, id);
-    var genres = Set.of(movie.genres().split(","));
-    return catalog.candidates().stream()
-        .filter(m -> m.id() != id)
-        .sorted(
-            Comparator.<Movie>comparingLong(
-                    m -> Arrays.stream(m.genres().split(",")).filter(genres::contains).count())
-                .reversed()
-                .thenComparing(Comparator.comparingDouble(Movie::rating).reversed())
-                .thenComparingLong(Movie::id))
-        .limit(6)
-        .toList();
+    return RelatedMovies.select(movie, catalog.candidates());
   }
 
   public static Movie require(MovieMapper movies, long id) {
@@ -78,6 +65,4 @@ public class MovieController {
     if (movie == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "这部电影暂时不在片库中");
     return movie;
   }
-
-  public record Page(List<Movie> items, long total, int page, int size) {}
 }

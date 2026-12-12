@@ -4,6 +4,7 @@ import vue from "@vitejs/plugin-vue";
 export default defineConfig({
   plugins: [vue()],
   server: {
+    fs: { allow: [".", "../shared"] },
     port: 5173,
     strictPort: true,
     proxy: {

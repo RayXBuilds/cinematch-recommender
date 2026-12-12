@@ -2,7 +2,12 @@
 import { ref } from "vue";
 import { useRecommendationObservation } from "../composables/observation";
 import type { Movie } from "../types";
-import { movieStatus, toggleWatchlist, notify } from "../state";
+import {
+  libraryUnavailable,
+  movieStatus,
+  toggleWatchlist,
+  notify,
+} from "../state";
 import Icon from "./Icon.vue";
 import { ratingLabel, sourceNote } from "../movieSource";
 const props = defineProps<{
@@ -67,7 +72,7 @@ function fallback(e: Event) {
       <button
         class="save-movie icon-button"
         :class="{ saved: movieStatus(movie.id) }"
-        :disabled="saving"
+        :disabled="saving || libraryUnavailable"
         :aria-label="
           movieStatus(movie.id)
             ? `从片单移除《${movie.title}》`

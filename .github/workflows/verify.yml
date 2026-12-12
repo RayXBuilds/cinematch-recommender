@@ -1,9 +1,9 @@
 name: Verify CineMatch
 on:
   push:
-    paths: ["frontend/**", "backend/**", "scripts/**", "docs/**", "data/**", "README.md", "compose*.yml", "Dockerfile", ".github/workflows/verify.yml"]
+    paths: ["frontend/**", "backend/**", "shared/**", "scripts/**", "docs/**", "data/**", "README.md", "compose*.yml", "Dockerfile", ".github/workflows/verify.yml"]
   pull_request:
-    paths: ["frontend/**", "backend/**", "scripts/**", "docs/**", "data/**", "README.md", "compose*.yml", "Dockerfile", ".github/workflows/verify.yml"]
+    paths: ["frontend/**", "backend/**", "shared/**", "scripts/**", "docs/**", "data/**", "README.md", "compose*.yml", "Dockerfile", ".github/workflows/verify.yml"]
 permissions:
   contents: read
 jobs:
@@ -36,6 +36,8 @@ jobs:
       - run: npx playwright install --with-deps chromium
         working-directory: frontend
       - name: Desktop and mobile browser flows
+        env:
+          SESSION_JDBC_ENABLED: "true"
         run: npm run test:e2e
         working-directory: frontend
       - name: Build and start actual Compose deployment
@@ -45,6 +47,8 @@ jobs:
           ADMIN_PASSWORD: Ci-model-admin-only-842!
           DATABASE_PASSWORD: ci-only-database-842
           MYSQL_ROOT_PASSWORD: ci-only-root-842
+          SESSION_JDBC_ENABLED: "true"
+          COMPOSE_PROJECT_NAME: cinematch-ci
         run: |
           mkdir -p backend/.data/catalog-posters
           cp frontend/e2e/fixtures/catalog/proxy-check.svg backend/.data/catalog-posters/
@@ -52,6 +56,12 @@ jobs:
           docker compose -p cinematch-ci up --build -d
           python3 scripts/verify_container.py before
           docker compose -p cinematch-ci stop app
+          archive="$(python3 scripts/backup_database.py compose --output .cache/ci-backups)"
+          python3 scripts/backup_database.py verify "$archive"
+          python3 scripts/backup_database.py extract "$archive" --to .cache/ci-backups/restore.sql
+          docker compose exec -T db sh -ec 'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; mysql -uroot -e "CREATE DATABASE ci_restore CHARACTER SET utf8mb4"; mysql -uroot ci_restore' < .cache/ci-backups/restore.sql
+          restored="$(docker compose exec -T db sh -ec 'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; mysql -uroot -BN ci_restore -e "SELECT (SELECT COUNT(*) FROM reviews) > 0 AND (SELECT COUNT(*) FROM SPRING_SESSION)=0 AND (SELECT COUNT(*) FROM SPRING_SESSION_ATTRIBUTES)=0"')"
+          test "$restored" = 1
           docker compose -p cinematch-ci restart db
           docker compose -p cinematch-ci up -d app
           python3 scripts/verify_container.py after

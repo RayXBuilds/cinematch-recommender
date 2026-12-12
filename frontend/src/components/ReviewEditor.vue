@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { ref, watch, nextTick } from "vue";
 import { api } from "../api";
-import { library, loadLibrary, notify, user } from "../state";
-import type { Movie } from "../types";
+import { loadLibrary, notify, user } from "../state";
+import type { Movie, Review } from "../types";
 import Icon from "./Icon.vue";
 const props = defineProps<{ movie: Movie | null }>();
 const emit = defineEmits<{ close: [] }>();
@@ -12,29 +12,33 @@ const dialog = ref<HTMLDialogElement>(),
   busy = ref(false),
   error = ref(""),
   deleting = ref(false),
+  hasReview = ref(false),
   loadFailed = ref(false);
 watch(
   () => props.movie,
-  async (movie) => {
+  async (movie, _, onCleanup) => {
+    const request = new AbortController();
+    onCleanup(() => request.abort());
     await nextTick();
+    if (request.signal.aborted) return;
     if (!movie) {
       dialog.value?.close();
       return;
     }
     error.value = "";
     loadFailed.value = false;
-    let review = library.reviews.find((r) => r.movieId === movie.id);
+    let review: Review | undefined;
     try {
-      const full = await api<{ movieId: number; stars: number; body: string }>(
-        `/me/reviews/${movie.id}`,
-      );
-      if (props.movie?.id !== movie.id || !user.value) return;
-      review = full;
+      review = await api<Review>(`/me/reviews/${movie.id}`, {
+        signal: request.signal,
+      });
     } catch (e) {
       if ((e as Error).name === "AbortError") return;
       loadFailed.value = true;
       error.value = (e as Error).message;
     }
+    if (request.signal.aborted || !user.value) return;
+    hasReview.value = !!review?.stars;
     stars.value = review?.stars || 0;
     body.value = review?.body || "";
     deleting.value = false;
@@ -95,7 +99,7 @@ async function save(remove = false) {
             :class="{ filled: n <= stars }"
             :aria-label="`${n} 星`"
             :aria-pressed="stars === n"
-            :disabled="busy"
+            :disabled="busy || loadFailed"
             @click="stars = n"
           >
             <Icon name="Star" :size="28" />
@@ -107,7 +111,7 @@ async function save(remove = false) {
             rows="4"
             maxlength="2000"
             placeholder="留住电影带来的感受，短评选填"
-            :disabled="busy"
+            :disabled="busy || loadFailed"
           />
         </label>
         <span class="muted small">{{ body.length }} / 2000</span>
@@ -128,10 +132,7 @@ async function save(remove = false) {
           </button>
         </div>
       </form>
-      <div
-        v-if="library.reviews.some((r) => r.movieId === movie?.id)"
-        class="review-delete"
-      >
+      <div v-if="hasReview" class="review-delete">
         <template v-if="deleting"
           ><p>删除这条评分和短评？电影仍保留在看过片单中。</p>
           <button

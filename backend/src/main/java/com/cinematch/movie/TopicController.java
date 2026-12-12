@@ -1,6 +1,6 @@
 package com.cinematch.movie;
 
-import com.cinematch.auth.ProfileController;
+import com.cinematch.catalog.MovieGenres;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
 import java.util.*;
@@ -67,7 +67,7 @@ public class TopicController {
   }
 
   private void validate(Input in) {
-    if ((!in.genre().isEmpty() && !ProfileController.GENRES.contains(in.genre()))
+    if ((!in.genre().isEmpty() && !MovieGenres.ALL.contains(in.genre()))
         || (in.yearFrom() != 0 && in.yearFrom() < 1888)
         || (in.yearTo() != 0 && in.yearTo() < 1888)
         || (in.yearFrom() > 0 && in.yearTo() > 0 && in.yearFrom() > in.yearTo())

@@ -32,6 +32,29 @@ class AlsModelTest {
   }
 
   @Test
+  void newArtifactsPersistPerItemCountsAndOldModelsNeedNoRetraining() {
+    var json = JsonMapper.builder().build();
+    var legacy = json.readValue("""
+        {"format":"cinematch.als.v1",
+         "parameters":{"rank":1,"iterations":2,"regularization":0.1,"seed":42},
+         "itemIds":[11,12],"factors":[[1.0],[2.0]]}
+        """, AlsModel.Artifact.class);
+    assertEquals(0, new AlsModel(legacy).trainingCount(11));
+    assertEquals(4, new AlsModel(legacy).predict(new double[] {2}, 12).orElseThrow());
+    var artifact = AlsModel.train(List.of(
+        new AlsModel.Rating(1, 12, 4, 10), new AlsModel.Rating(2, 11, 3, 11),
+        new AlsModel.Rating(2, 12, 5, 12)), legacy.parameters(), n -> {});
+    assertEquals("cinematch.als.v2", artifact.format());
+    var restored = new AlsModel(json.readValue(json.writeValueAsString(artifact), AlsModel.Artifact.class));
+    assertEquals(1, restored.trainingCount(11));
+    assertEquals(2, restored.trainingCount(12));
+    assertEquals(0, restored.trainingCount(13));
+    for (var counts : Arrays.asList(null, new int[] {1}, new int[] {2, 0}, new int[] {1, 100001}))
+      assertThrows(IllegalArgumentException.class, () -> new AlsModel.Artifact(
+          artifact.format(), artifact.parameters(), artifact.itemIds(), artifact.factors(), counts));
+  }
+
+  @Test
   void rejectsCorruptParametersRatingsAndArtifacts() {
     assertThrows(IllegalArgumentException.class, () -> new AlsModel.Parameters(0, 15, .1, 42));
     assertThrows(

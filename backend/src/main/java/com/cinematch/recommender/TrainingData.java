@@ -41,6 +41,13 @@ public class TrainingData {
   public record Input(
       List<AlsModel.Rating> ratings, List<Mapping> mappings, Map<String, Object> summary) {}
 
+  // Earlier manifests predate the offline option and always used live database IDs.
+  private static boolean hasLiveIds(tools.jackson.databind.JsonNode manifest) {
+    return !manifest.has("catalogIdMode") || "live".equals(manifest.path("catalogIdMode").asText());
+  }
+
+  private static final String OFFLINE_IDS = "电影编号仅供离线评估，请连接目标片库重新准备训练源";
+
   private final Path root;
   private final JdbcTemplate jdbc;
   private final JsonMapper json = JsonMapper.builder().build();
@@ -88,6 +95,7 @@ public class TrainingData {
               && p.getFileName().toString().matches("[a-z0-9][a-z0-9-]{0,59}")) {
             try {
               var m = json.readTree(checked(p, "manifest.json", 1_000_000).toFile());
+              boolean live = hasLiveIds(m);
               out.add(
                   new Dataset(
                       p.getFileName().toString(),
@@ -95,8 +103,8 @@ public class TrainingData {
                       m.path("users").asInt(),
                       m.path("items").asInt(),
                       m.path("mappedItems").asInt(),
-                      true,
-                      "训练时重新校验 SHA-256、电影身份与实际行数"));
+                      live,
+                      live ? "训练时重新校验 SHA-256、电影身份与实际行数" : OFFLINE_IDS));
             } catch (Exception e) {
               out.add(new Dataset(p.getFileName().toString(), 0, 0, 0, 0, false, "清单不可读取，请重新准备数据"));
             }
@@ -138,6 +146,7 @@ public class TrainingData {
     } else {
       Path dir = dataset(name);
       var manifest = json.readTree(checked(dir, "manifest.json", 1_000_000).toFile());
+      if (!hasLiveIds(manifest)) throw new IllegalArgumentException(OFFLINE_IDS);
       if (!manifest.path("format").asText().equals("cinematch.ratings.v1"))
         throw new IllegalArgumentException("训练清单版本不支持");
       Path ratingFile = checked(dir, "ratings.csv", 128_000_000),

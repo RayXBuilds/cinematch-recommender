@@ -4,6 +4,9 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.cinematch.admin.AdminController;
 import com.cinematch.catalog.CatalogImportService;
+import com.cinematch.catalog.MovieInput;
+import com.cinematch.movie.MovieMapper;
+import com.cinematch.movie.MovieSearch;
 import java.nio.file.*;
 import java.util.*;
 import org.junit.jupiter.api.Test;
@@ -22,6 +25,9 @@ import tools.jackson.databind.json.JsonMapper;
     })
 class CatalogImportTest {
   @Autowired CatalogImportService importer;
+  @Autowired AdminController admin;
+  @Autowired MovieMapper movies;
+  @Autowired MovieSearch search;
   @Autowired JdbcTemplate jdbc;
   @TempDir Path directory;
 
@@ -30,7 +36,7 @@ class CatalogImportTest {
         id,
         "https://movie.douban.com/subject/" + id + "/",
         "2025",
-        new AdminController.Input(
+        new MovieInput(
             title,
             "Original " + id,
             year,
@@ -91,6 +97,40 @@ class CatalogImportTest {
             userId));
     assertEquals(
         "douban", jdbc.queryForObject("SELECT data_source FROM movies WHERE id=13", String.class));
+  }
+
+  @Test
+  void hiddenMoviesKeepTheirIdentityAndDeletedSourcesStayExcluded() throws Exception {
+    var input = file(entry("910000007", "电影展示状态", 2024));
+    var query = new MovieSearch.Query("电影展示状态", "", "recent", 1, 12, 0, 0, 0);
+    assertEquals(0, search.search(query).total());
+    importer.importFile(input);
+    long id = jdbc.queryForObject("SELECT id FROM movies WHERE source_id='910000007'", Long.class);
+    assertEquals(id, search.search(query).items().getFirst().id());
+    jdbc.update("UPDATE movies SET featured=TRUE WHERE id=?", id);
+    jdbc.update("INSERT INTO users(username,display_name,password_hash) VALUES('viewer7','影迷','x')");
+    long owner = jdbc.queryForObject("SELECT id FROM users WHERE username='viewer7'", Long.class);
+    jdbc.update("INSERT INTO reviews(user_id,movie_id,stars,body) VALUES(?,?,4,'保留短评')", owner, id);
+    jdbc.update("INSERT INTO library_entries(user_id,movie_id,status) VALUES(?,?,'WATCHED')", owner, id);
+
+    admin.visibility(id, new AdminController.Visibility(false));
+    assertEquals(new CatalogImportService.Result(0, 0, 1), importer.importFile(input));
+    assertEquals(0, search.search(query).total());
+    assertFalse(movies.featured().stream().anyMatch(m -> m.id() == id));
+    assertEquals(id, search.unlisted("电影展示状态", 1).items().getFirst().id());
+    admin.visibility(id, new AdminController.Visibility(true));
+    assertEquals(new CatalogImportService.Result(0, 1, 0), importer.importFile(input));
+    assertEquals(id, search.search(query).items().getFirst().id());
+    assertEquals("保留短评", jdbc.queryForObject(
+        "SELECT body FROM reviews WHERE user_id=? AND movie_id=?", String.class, owner, id));
+    assertEquals("WATCHED", jdbc.queryForObject(
+        "SELECT status FROM library_entries WHERE user_id=? AND movie_id=?", String.class, owner, id));
+
+    admin.delete(id);
+    assertEquals(new CatalogImportService.Result(0, 0, 1), importer.importFile(input));
+    assertEquals(0, search.search(query).total());
+    assertNull(movies.find(id));
+    assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM reviews WHERE user_id=?", Integer.class, owner));
   }
 
   @Test

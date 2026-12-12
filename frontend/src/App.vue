@@ -1,7 +1,16 @@
 <script setup lang="ts">
 import { onMounted, ref, watch } from "vue";
 import { useRouter, useRoute } from "vue-router";
-import { user, authOpen, toast, loadSession, logout } from "./state";
+import {
+  user,
+  authOpen,
+  toast,
+  loadSession,
+  logout,
+  libraryError,
+  libraryLoading,
+  loadLibrary,
+} from "./state";
 import Icon from "./components/Icon.vue";
 import AuthDialog from "./components/AuthDialog.vue";
 const router = useRouter(),
@@ -90,7 +99,21 @@ onMounted(loadSession);
       </div>
     </div>
   </header>
-  <main id="main" tabindex="-1"><RouterView /></main>
+  <main id="main" tabindex="-1">
+    <div v-if="user && libraryError" class="page-container">
+      <div class="undo-note" role="alert">
+        <span>片单状态暂时无法同步。{{ libraryError }}</span>
+        <button
+          class="text-link"
+          :disabled="libraryLoading"
+          @click="loadLibrary"
+        >
+          {{ libraryLoading ? "正在重试…" : "重试加载片单" }}
+        </button>
+      </div>
+    </div>
+    <RouterView />
+  </main>
   <footer class="site-footer">
     <RouterLink to="/" class="footer-brand"
       >CineMatch<span>让好电影，遇见你。</span></RouterLink

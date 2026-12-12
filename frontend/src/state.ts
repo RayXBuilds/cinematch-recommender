@@ -10,6 +10,9 @@ export {
 } from "./stores/session";
 export {
   library,
+  libraryError,
+  libraryLoading,
+  libraryUnavailable,
   libraryRevision,
   loadLibrary,
   movieStatus,

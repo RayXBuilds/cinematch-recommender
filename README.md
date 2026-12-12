@@ -19,10 +19,11 @@ CineMatch 是一个可持续维护的个人电影推荐系统，围绕电影发�
 | 想了解什么 | 文档 |
 |---|---|
 | 环境准备、开发启动、JAR / MySQL 部署、管理员、备份与升级 | [详细部署与运行指南](docs/deployment.md) |
+| 会话共享、限流、告警与恢复演练 | [运行配置](docs/deployment.md#6-配置项与数据目录) · [数据库备份与恢复](docs/database-backups.md) |
 | 注册、个人中心、片单、推荐与管理后台的操作顺序 | [页面操作与执行步骤](docs/usage.md) |
 | 当前算法、信号权重、冷启动、探索模式及评估复现 | [推荐算法与评估指南](docs/recommendation.md) |
 | 从克隆代码开始：下载官方评分、生成映射、ALS 训练、启用与备份 | [可训练推荐模型操作指南](docs/recommendation-models.md) |
-| 推荐效果、对照实验与局限 | [ALS 与融合推荐评估](docs/recommendation-model-evaluation.md) · [基础混合推荐评估](docs/recommendation-evaluation.md) · [探索模式评估](docs/recommendation-discovery-evaluation.md) · [本站推荐观察与评估口径](docs/recommendation-observation.md) |
+| 推荐效果、对照实验与局限 | [样本加权评估](docs/recommendation-confidence-evaluation.md) · [电影映射与长尾实验](docs/recommendation-tail-evaluation.md) · [少量评分与完整片库对照](docs/recommendation-sparse-evaluation.md) · [ALS 与融合推荐评估](docs/recommendation-model-evaluation.md) · [基础混合推荐评估](docs/recommendation-evaluation.md) · [探索模式评估](docs/recommendation-discovery-evaluation.md) · [本站推荐观察与评估口径](docs/recommendation-observation.md) |
 | 仓库自带 923 部电影、海报、导入与资料来源 | [电影数据与使用说明](docs/data-sources.md) · [片库文件](data/catalog/movies.json) |
 | 模块边界、图表维护与已完成验收 | [架构说明](docs/architecture.md) · [图表维护](docs/diagrams/README.md) · [验收记录](docs/verification.md) |
 | 15 分钟答辩、系统与推荐算法展示、逐页讲稿和演示安排 | [答辩材料](docs/defense/README.md) · [可编辑 PPTX](docs/defense/CineMatch-Defense.pptx) · [PDF 预览](docs/defense/CineMatch-Defense.pdf) · [讲稿手册](docs/defense/speaker-guide.md) |
@@ -38,7 +39,7 @@ CineMatch 是一个可持续维护的个人电影推荐系统，围绕电影发�
 - 片单：想看 / 看过切换、搜索排序、分页、多选批量操作及撤销；移出片单保留独立评分。
 - 自定义片单：创建、重命名、介绍、影片封面、逐片备注、上下排序、批量添加及 JSON 导出；按账号隔离。
 - 推荐实验室：真实观影指纹、评分引导、模型状态与逐片推荐依据；可训练 ALS-WR 与内容、相似用户评分融合；精选 / 探索模式、临时类型与时长筛选、不重复换一组；支持游客冷启动，排除已收藏、评分及隐藏的影片。
-- 管理：电影增删改查、首页甄选、用户概览、首页专题、ALS 训练进度、模型版本启用 / 回退 / 导出，以及按版本 / 模式 / 用户分组的推荐观察。无默认管理员账号。
+- 管理端支持电影增改、隐藏与恢复、永久删除、首页甄选、用户概览、首页专题、ALS 训练进度、模型版本启用 / 回退 / 导出、推荐观察、按实验组比较长尾曝光、接口性能统计与近期告警。无默认管理员账号。
 - 数据：Flyway 数据库迁移；本地 H2 文件库；MySQL 8.4 与 Docker Compose 配套；新增合集、专题、推荐观察与模型版本迁移。
 
 仓库已收录当前本地片库：**923 部电影资料 + 905 张扩充海报**，另复用前端已有的种子图片。`data/catalog/` 约 45 MiB，包含来源和 SHA-256 清单，克隆后无需重新抓取电影数据；用下方 `--catalog` 命令导入。页面区分种子演示分、外部数据集的历史参考分和个人评分；923 部目录的参考分来自 2025 年快照。详见 [电影数据与使用说明](docs/data-sources.md)。
@@ -48,6 +49,10 @@ CineMatch 是一个可持续维护的个人电影推荐系统，围绕电影发�
 ![CineMatch recommendation lab](docs/screenshots/recommendation-lab-desktop.png)
 
 图中为隔离测试账号及小型测试模型；数据来自实际评分与训练状态。当前本机可使用完整 MovieLens 历史评分训练，部署与效果评估见上方独立文档。
+
+MovieLens 1M 和 latest-small 可分别准备为独立训练源。本次在 923 部片库中分别核对到 90 部和 590 部电影。后者单片评分更少，无法仅凭覆盖判断效果。新版增加了默认关闭的[长尾推荐实验](docs/recommendation-tail-evaluation.md)，不自动切换活动模型。
+
+新训练版本在模型管理页列出单片评分人数分布和中位数。可单独开启[样本加权对照实验](docs/recommendation-confidence-evaluation.md)，观察低样本电影降权后的收藏率与覆盖变化。两个实验默认都关闭。
 
 ## 架构与功能图
 
@@ -89,7 +94,7 @@ Vue 单页应用与 Spring Boot API 组成一个可独立运行的应用，生�
 bash scripts/dev.sh --catalog
 ```
 
-首次校验仓库片库、自动安装前端依赖，并事务导入 923 部电影。重复启动按来源匹配更新，保留电影 ID 和个人记录，跳过后台人工编辑的条目。打开 `http://127.0.0.1:5173`，后端监听 `http://127.0.0.1:8080`，按 Ctrl+C 停止。H2 数据默认保存在 `backend/.data/`；普通账号在页面注册，管理员初始化见 [部署指南](docs/deployment.md#5-初始化管理员)。
+首次校验仓库片库、自动安装前端依赖，并事务导入 923 部电影。重复启动按来源匹配更新，保留电影 ID 和个人记录，跳过人工编辑、后台隐藏和已登记永久删除来源的条目。打开 `http://127.0.0.1:5173`，后端监听 `http://127.0.0.1:8080`，按 Ctrl+C 停止。H2 数据默认保存在 `backend/.data/`，普通账号在页面注册，管理员初始化见 [部署指南](docs/deployment.md#5-初始化管理员)。
 
 完整页面与 API 可打包为一个 JAR。停止开发服务后，在仓库根目录执行：
 
@@ -115,6 +120,7 @@ Docker / MySQL 使用同一份片库：按 [部署指南](docs/deployment.md#8-d
 ```text
 frontend/        Vue 页面、组件、独立状态模块、样式与桌面 / 手机 E2E
 backend/         Spring Boot API、权限、推荐、Flyway 和测试
+shared/          前后端和片库校验共用的电影类型清单
 data/catalog/    923 部电影、905 张海报、来源与文件校验清单
 scripts/         开发、构建、片库校验及目录导入工具
 docs/            部署操作、架构图、算法评估、数据来源与验收记录

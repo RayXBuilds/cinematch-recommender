@@ -42,6 +42,9 @@ def check_bundle():
     require(len(raw) == manifest['catalogBytes'] and hashlib.sha256(raw).hexdigest() == manifest['catalogSha256'],
             'Catalog size/hash mismatch')
     entries = json.loads(raw)
+    genres = json.loads((ROOT / 'shared/movie-genres.json').read_text(encoding='utf-8'))
+    require(len(set(genres)) == len(genres) and all(g and g == g.strip() for g in genres),
+            'Duplicate, blank or untrimmed movie genre')
     require(len(entries) == manifest['movieCount'] and 0 < len(entries) <= 10000, 'Wrong movie count')
     require(len({row['sourceId'] for row in entries}) == len(entries), 'Duplicate movie identities')
     references = set()
@@ -53,6 +56,7 @@ def check_bundle():
         require(re.fullmatch(r'\d{4}(?:-\d{2}-\d{2})?', entry['snapshot']) is not None, 'Invalid snapshot')
         movie = entry['movie']
         require(set(movie) == MOVIE_FIELDS, f'Unexpected metadata fields: {key}')
+        require(set(movie['genres'].split(',')).issubset(genres), f'Unknown movie genre: {key}')
         require(0 <= movie['rating'] <= 10 and movie['ratingCount'] >= 0, f'Invalid rating: {key}')
         require(1888 <= movie['releaseYear'] <= 2100 and 1 <= movie['runtime'] <= 600, f'Invalid year/runtime: {key}')
         require(isinstance(movie['featured'], bool), f'Invalid featured flag: {key}')

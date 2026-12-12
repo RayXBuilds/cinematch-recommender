@@ -1,5 +1,6 @@
 package com.cinematch.auth;
 
+import com.cinematch.catalog.MovieGenres;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
 import java.security.Principal;
@@ -12,10 +13,6 @@ import org.springframework.web.server.ResponseStatusException;
 @RestController
 @RequestMapping("/api/me/profile")
 public class ProfileController {
-  public static final Set<String> GENRES =
-      Set.of(
-          "剧情", "喜剧", "爱情", "科幻", "动画", "动作", "冒险", "悬疑", "惊悚", "恐怖", "犯罪", "奇幻", "家庭", "音乐", "歌舞",
-          "传记", "历史", "战争", "运动", "西部", "纪录片", "武侠", "古装");
   private final AccountMapper accounts;
   private final ProfileMapper profiles;
 
@@ -32,7 +29,7 @@ public class ProfileController {
   @PutMapping
   @Transactional
   public ProfileMapper.Profile save(Principal principal, @Valid @RequestBody Input input) {
-    if (!GENRES.containsAll(input.preferredGenres()))
+    if (!MovieGenres.ALL.containsAll(input.preferredGenres()))
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择有效的电影类型");
     long id = accounts.findByUsername(principal.getName()).id();
     profiles.rename(id, input.displayName().strip());

@@ -2,7 +2,7 @@
 
 [返回 README](../README.md) · [部署与执行](deployment.md) · [页面操作](usage.md)
 
-版本说明：2026-10-14。当前是 **可训练 ALS-WR + 内容偏好 + 邻域协同 + 平滑口碑**，默认返回最多 12 部电影。活动模型与有效个人评分不足时使用原混合推荐；最新评分会在下一次请求求解个人向量。
+2026-12-13 更新。当前使用 **可训练 ALS-WR + 内容偏好 + 邻域协同 + 平滑口碑**，默认返回最多 12 部电影。活动模型或有效个人评分不足时使用原混合推荐。满足条件时，下一次推荐将根据最新评分求解个人向量。
 
 [模型数据准备、训练与版本管理](recommendation-models.md) · [本轮独立 ALS / 融合评估](recommendation-model-evaluation.md)。此前的 [基础混合评估](recommendation-evaluation.md) 和 [探索模式评估](recommendation-discovery-evaluation.md) 保留作为历史实验记录，不表示新模型在当前目录的线上效果。
 
@@ -12,7 +12,7 @@
 
 [![当前混合推荐流程](diagrams/04-recommendation-flow.png)](diagrams/04-recommendation-flow.svg)
 
-入口是 `GET /api/recommendations`，返回包含 `movie`、`reason`、`exploration`、`engine`、`modelVersion`、`modelApplied` 的数组。查询参数：
+推荐页每组调用一次 `GET /api/recommendations/page`，同时返回 `picks`（电影、理由、探索标记、请求 ID 和模型信息）与 `status`（类型分布、模型覆盖及启用状态）。原有 `GET /api/recommendations` 仍返回推荐数组，`GET /api/recommendations/status` 仍可单独查询状态。两个推荐列表入口共用下列参数。
 
 | 参数 | 默认值 | 可选值与作用 |
 |---|---|---|
@@ -30,7 +30,9 @@ curl --fail --silent --show-error --get 'http://127.0.0.1:8080/api/recommendatio
   --data-urlencode 'maxRuntime=120'
 ```
 
-服务端按首页甄选、评分人数降序召回最多 5,000 部电影。排除本人所有想看 / 看过电影、已评分电影、主动隐藏电影及请求临时排除项，再按类型和片长执行硬筛选。片库超过 5,000 部时并非全库召回，小众影片可能在这一阶段就未被取到。
+服务端按首页甄选优先、评分人数降序、电影 ID 升序召回最多 5,000 部公开电影。默认池额外读取一条判断是否超限，额外行不参与排序。若公开电影超过 5,000 部且本次指定了类型或片长，数据库先按这些条件筛选，再按相同次序取前 5,000 部。由此可以召回全站热门池之外的电影。匹配超过上限时仍会截断，未指定条件的请求沿用默认池。
+
+排序前排除本人想看、看过、已评分、主动隐藏及请求临时排除的电影，再次校验类型和片长。任何个人排除项都不参与公共缓存。大库按条件召回会改变可选电影、类型权重与探索阈值。推荐页的 `mappedMovies` 统计本次候选和个人历史中可验证的模型映射，单独的状态接口使用默认池。
 
 内容特征统计使用“召回电影 + 本人片单或评分涉及的电影”的去重并集，不只使用筛选后的候选。游客没有历史、长期偏好和邻居信号，可以通过本次类型筛选冷启动。
 
@@ -67,7 +69,9 @@ content(u, i) = dot(v(i), p(u)) − 0.80 × dot(v(i), n(u))
 
 ## 3. 邻域协同过滤
 
-数据库先从与本人至少有两部共同评分的账号中，按共同评分数召回最多 200 个邻居，最多读取 50,000 条评分；排序器再执行更严格的筛选：
+本人少于 3 条评分或给出的星级全部相同时跳过邻居查询。其余情况下，数据库从与本人至少有两部共同评分的账号中，按共同评分数降序、账号 ID 升序召回最多 200 人，再按账号和电影 ID 升序取前 50,000 条评分。先在数据库里汇总每位邻居在该范围内的记录数及电影 ID 边界。最后一位邻居的历史可能仅部分入选，后续查询也遵守同一边界。
+
+如果可参与计算的人数超过 40，且读取全部共同评分再补读最多 40 人的完整历史，按行数上限估算仍比直接读取更省，就先取共同评分，选出邻居后再取入选者的历史。其他情况下直接读取有效候选邻居在上述范围内的评分。两条路径共用以下规则。
 
 1. 本人至少有 3 条评分，与该邻居至少有 3 部共同评分。
 2. 在共同评分上计算 Pearson 相关；任一方评分无方差时不使用该邻居。
@@ -117,6 +121,16 @@ scoreWithModel(u,i) = score(u,i) + 0.45 × (prediction(u,i) − 3) / 2
 
 权重 0.45 由独立验证阶段选定，测试结果与局限见 [模型评估](recommendation-model-evaluation.md)。未映射的候选不增加这一项，仍参与排序。`modelApplied` 表示这部电影实际叠加了模型分，`engine` / `modelVersion` 表示整次请求所用配置。预测星级是模型数值，不显示为匹配百分比。
 
+对总评分数不超过 10 且有效映射评分至少 3 条的用户，默认精选在没有指定类型、时长时可以使用 [SparseRanking](../backend/src/main/java/com/cinematch/movie/SparseRanking.java)。只有 v2 模型有电影训练评分数。令 S 为候选中可预测且本人未评分的电影，n 为该片的训练评分数。多样性重排前，仅为 S 内的电影增加下式。
+
+```text
+delta(i) = 0.20 × (sqrt(n_i) − mean_{j∈S}(sqrt(n_j))) / sqrt(max_{j∈S}(n_j))
+```
+
+中心化避免给全部映射电影统一加分。S 在排除隐藏、已入片单和本批跳过的电影前计算，实际返回仍严格排除这些电影。S 少于两部、训练数量相同、使用旧模型或关闭开关时跳过修正。原始预测星级、探索模式、有筛选条件的排序均保持不变。权重选择、热门集中度和覆盖变化见[少量评分评估](recommendation-sparse-evaluation.md)。
+
+另外提供默认关闭的[样本加权](recommendation-confidence-evaluation.md)，对有效训练人数少于 20 的电影按样本数及用户已映射的评分数缩减高于 3 星部分的 ALS 加分。原始模型预测、口碑、内容、邻居和上述数量修正均保留。排序和协同推荐理由采用同一调整值。
+
 平滑用于减弱少量高分记录的影响。这里的评分和人数来自电影资料，本站个人星级不会实时改变它们；历史快照人数只是流行度代理。
 
 如果用户**没有任何片单状态、没有评分，同时本次指定了类型**，采用较保守的冷启动公式：
@@ -129,6 +143,8 @@ score(u, i) = 0.85 × quality(i) + 0.15 × content(u,i)
 
 ## 5. 多样性与探索发现
 
+部署者可以单独开启[长尾推荐实验](recommendation-tail-evaluation.md)。符合条件的实验组只在第 12 位为参考分至少 7、评分人数至少 20 且低于热门分界的候选加 0.03 分，前 11 位与原精选一致。默认关闭，探索和带筛选的请求不分流。
+
 逐个挑选最多 12 部：每轮优先考虑每位署名导演在已选结果中少于两部的候选，没有其他可选项时放宽。随后扣除与已选电影最大相似度的惩罚：
 
 ```text
@@ -136,11 +152,11 @@ adjusted(i) = score(i) − 0.08 × max(dot(v(i), v(j)))
                                       j 为已选电影
 ```
 
-第一部没有相似度惩罚，分数相同按电影 ID 升序决定。这是 MMR 风格重排；相似度包含完整内容特征，不是仅比较类型。
+第一部没有相似度惩罚，分数相同按电影 ID 升序决定。MMR 重排按原始相关分从高到低扫描。已选电影增加时，最大相似度只会增加或保持不变。若剩余候选的相关分加上本轮可能的最高新颖度奖励仍低于当前最佳分，即可停止本轮扫描。上界相等时仍需比较电影 ID。只有可能入选的候选才补算与已选电影的相似度，最终入选时生成理由。
 
 默认 `balanced` 没有专门的探索配额。`explore` 在第 2、4、6、8、10、12 位尝试从以下候选选择：
 
-- 评分人数低于本次完整召回集合的第 80 百分位阈值，不以类型筛选后的子集重新统计。
+- 评分人数低于本次召回池的第 80 百分位阈值。阈值在个人排除和排序阶段的筛选之前计算。
 - 至少 20 份评分，外部参考分至少 7/10。
 - 原始相关分比本轮满足导演约束的最佳候选最多低 0.35。
 
@@ -162,16 +178,19 @@ novelty(i) = 0.08 × (1 − ln(1+c(i)) / ln(1+maxCandidateCount))
 
 详情页“相似电影”是另一条简单路径：按与当前影片的类型交集数量排序，再按参考分排序，最多返回 6 部。它不使用上述个人画像和协同分支，不能套用个性化推荐的评估结果。
 
-原混合观测版本为 `hybrid-v2.1`；个人模型参与时使用 `als-v1:<模型 UUID>`，可在后台区分实际服务版本。登录且启用记录时返回 `requestId`，卡片实际可见后才记曝光，收藏与评分由服务端归因；游客不记录。自定义合集不参与偏好，只有想看 / 看过状态、评分、偏好与隐藏反馈参与。完整指标口径、保留期限与效果判断边界见 [本站推荐观察与评估](recommendation-observation.md)。
+观测按原混合 `hybrid-v2.1`、常规 ALS 融合 `als-v1:<模型 UUID>`、少量评分修正 `als-sparse-v2:<模型 UUID>` 分组。登录且开启观察时返回 `requestId`，卡片可见、点击或直接隐藏可计曝光。服务端按操作来源记录隐藏，并按最近曝光归因收藏和评分。游客不记录。自定义合集不参与偏好。详见[本站推荐观察与评估](recommendation-observation.md)。
 
 ## 7. 代码位置与运行成本
 
 | 职责 | 实现 |
 |---|---|
-| 参数验证、账号信号组装 | [RecommendationController.java](../backend/src/main/java/com/cinematch/movie/RecommendationController.java) |
+| 参数验证、身份解析和响应 | [RecommendationController.java](../backend/src/main/java/com/cinematch/movie/RecommendationController.java) |
+| 账号信号组装、模型调用和观察记录 | [RecommendationApplicationService.java](../backend/src/main/java/com/cinematch/movie/RecommendationApplicationService.java) |
 | 特征、画像、协同、冷启动和重排 | [RecommendationService.java](../backend/src/main/java/com/cinematch/movie/RecommendationService.java) |
-| 电影候选、详情和相似电影 | [MovieMapper.java](../backend/src/main/java/com/cinematch/movie/MovieMapper.java)、[MovieController.java](../backend/src/main/java/com/cinematch/movie/MovieController.java) |
-| 片单、评分和邻居召回 | [LibraryMapper.java](../backend/src/main/java/com/cinematch/library/LibraryMapper.java) |
+| 电影候选、详情和相似电影 | [MovieMapper.java](../backend/src/main/java/com/cinematch/movie/MovieMapper.java)、[MovieController.java](../backend/src/main/java/com/cinematch/movie/MovieController.java)、[RelatedMovies.java](../backend/src/main/java/com/cinematch/movie/RelatedMovies.java) |
+| 片单和评分摘要 | [LibraryMapper.java](../backend/src/main/java/com/cinematch/library/LibraryMapper.java) |
+| 邻居召回与协同分 | [NeighborMapper.java](../backend/src/main/java/com/cinematch/movie/NeighborMapper.java)、[NeighborService.java](../backend/src/main/java/com/cinematch/movie/NeighborService.java) |
+| 内容特征与公共候选快照 | [RecommendationFeatures.java](../backend/src/main/java/com/cinematch/movie/RecommendationFeatures.java) |
 | ALS 训练、矩阵求解与个人 fold-in | [AlsModel.java](../backend/src/main/java/com/cinematch/recommender/AlsModel.java) |
 | 训练源、快照、版本生命周期 | [TrainingData.java](../backend/src/main/java/com/cinematch/recommender/TrainingData.java)、[ModelRegistry.java](../backend/src/main/java/com/cinematch/recommender/ModelRegistry.java) |
 | 真实口味分布与模型状态 | [RecommendationLab.vue](../frontend/src/components/RecommendationLab.vue) |
@@ -179,7 +198,11 @@ novelty(i) = 0.08 × (1 − ln(1+c(i)) / ln(1+maxCandidateCount))
 | 排序规则回归 | [RecommendationTest.java](../backend/src/test/java/com/cinematch/RecommendationTest.java) |
 | 数据切分、对照与指标输出 | [RecommendationEvaluationTest.java](../backend/src/test/java/com/cinematch/RecommendationEvaluationTest.java) |
 
-当前公共电影候选使用进程内 5 分钟缓存，后台电影变更及目录导入事务提交后主动失效。内容特征缓存一个按电影列表内容匹配的不可变快照；包含召回上限外的本人历史时会重建 / 替换，因此跨用户命中率受历史差异影响。个人偏好、邻居评分与推荐结果仍每次计算，不跨用户缓存。ALS 活动模型的电影向量按版本缓存在进程内，版本切换后重载；每次重新求解个人向量。无需向量数据库或独立训练服务。5,000 个候选、200 个邻居召回、50,000 条评分及 40 个参与计算的邻居是规模边界，不等于已完成该规模的生产并发压测。
+公共候选缓存保留一个默认池和最多两个筛选池，有效期 5 分钟。片库变动提交后本机立即清空，其他实例通过共享版本同步。分词、内容向量和热度统计按电影完整内容及顺序复用，最多保留三份不可变快照，每份有效期 5 分钟。同一池的并发请求共用首次构建。个人历史包含候选范围外或资料已变化的电影时，当前请求复用分词并重新计算并集权重。个人偏好、邻居评分与推荐结果不跨用户缓存。性能和兼容性对照见 [验证记录](verification.md#2026-12-13-推荐召回与跨实例协调)。
+
+每选出一部电影，重排器只需更新其余候选与已选电影的最大相似度。即使某部电影因导演限制暂时无法入选，这一步也会更新它，保证后续放宽限制时分数仍然准确。
+
+ALS 活动模型按版本缓存。推荐列表和口味分布共用本次请求的评分摘要与模型快照。用户向量仅在实际推荐且满足条件时求解一次。展开观影指纹引导后才请求引导电影。单批返回的电影按原顺序一次写入观察表，曝光仍需单独上报。实测条件与结果见 [验证记录](verification.md#2026-12-13-推荐性能与接口监控)。
 
 ## 8. 评估与复现
 
@@ -191,6 +214,9 @@ novelty(i) = 0.08 × (1 − ln(1+c(i)) / ln(1+maxCandidateCount))
 
 | 报告 | 回答的问题 | 结论与完整数据 |
 |---|---|---|
+| [样本加权评估](recommendation-confidence-evaluation.md) | 低样本电影的协同加分是否过大？ | 145 人历史回放中平均 NDCG@12 从 0.25641 到 0.25824，电影覆盖略降，默认关闭。 |
+| [电影映射与长尾实验](recommendation-tail-evaluation.md) | 增加长尾片推荐位的代价如何？ | 两份数据的完整片库模拟中长尾占比都上升，映射子集的 NDCG 均有下降。保留实验开关，默认关闭。 |
+| [少量评分评估](recommendation-sparse-evaluation.md) | 只提供 3、5 或 10 条评分时，电影的训练评分数有帮助吗？ | 90 部映射片上平均 NDCG@12 从 0.2600 到 0.3120，头部占比上升。923 部混合片库另测覆盖。 |
 | [ALS 模型与融合评估](recommendation-model-evaluation.md) | 可训练模型能否改善原混合排序？ | 训练、验证和测试分离；有收益也有覆盖率代价，热门基线仍更高。 |
 | [基础混合推荐评估](recommendation-evaluation.md) | 类型累加、内容分支、完整混合算法如何比较？ | 同一批 100 位用户，NDCG@12 从 0.0641 到 0.2239；但片库覆盖率从 7.21% 降至 5.49%。[JSON](recommendation-evaluation.json) |
 | [探索模式评估与上线决策](recommendation-discovery-evaluation.md) | 增加小众曝光的代价是什么？ | 另一批 100 位用户，默认 / 探索 NDCG@12 为 0.2283 / 0.1720，长尾曝光为 10.83% / 50.75%；保留默认精选，探索由用户选择。[JSON](recommendation-discovery-evaluation.json) |
@@ -249,7 +275,7 @@ bash scripts/mvn.sh -Dtest=RecommendationEvaluationTest \
 ## 9. 当前局限与后续验证方向
 
 - MovieLens 较早，评估样本是有充分历史且测试期继续活跃的用户，不能等同于当前中文片库的线上满意度。
-- 评估数据缺少导演、国家和本站主动偏好；导演限制、隐藏反馈与冷启动修正由规则测试和实际片库操作覆盖，现有离线指标不能证明这些信号的效果。
+- 早期 MovieLens 实验缺少导演和国家信息。少量评分评估补充了本地电影元数据，仍缺少站内用户主动偏好、隐藏和邻居行为。
 - 所有评估用户都有历史评分，因此新用户的 `0.85 / 0.15` 冷启动权重没有通过这批用户直接验证。
 - 个人项目共同评分稀少时，协同贡献有限；积累本站真实交互后，应单独观察新用户、稀疏用户和活跃用户。
 - 默认排序仍有跨用户结果集中问题。探索增加长尾曝光和覆盖率，但本轮类型多样性下降，应分别看各项指标。

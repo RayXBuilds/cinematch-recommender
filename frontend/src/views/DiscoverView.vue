@@ -1,28 +1,21 @@
 <script setup lang="ts">
-import {
-  computed,
-  onMounted,
-  onBeforeUnmount,
-  reactive,
-  ref,
-  watch,
-} from "vue";
+import { computed, reactive, ref, shallowRef, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api } from "../api";
 import type { Movie, MoviePage, CatalogTopic } from "../types";
-import { movieStatus, toggleWatchlist, notify } from "../state";
+import {
+  libraryUnavailable,
+  movieStatus,
+  toggleWatchlist,
+  notify,
+} from "../state";
 import MovieCard from "../components/MovieCard.vue";
 import Icon from "../components/Icon.vue";
 import { MOVIE_GENRES } from "../genres";
 const route = useRoute(),
   router = useRouter();
-const featured = ref<Movie | null>(null),
-  data = ref<MoviePage>(),
-  loading = ref(true),
-  error = ref(""),
-  saving = ref(false);
+const saving = ref(false);
 const genres = ["全部", ...MOVIE_GENRES];
-const topics = ref<CatalogTopic[]>([]);
 const filterForm = reactive({ yearFrom: "", yearTo: "", maxRuntime: "0" });
 watch(
   () => route.query,
@@ -57,8 +50,110 @@ function topicQuery(topic: CatalogTopic) {
 const genre = computed(() => String(route.query.genre || ""));
 const sort = computed(() => String(route.query.sort || "popular"));
 const q = computed(() => String(route.query.q || ""));
-const page = computed(() => Math.max(1, Number(route.query.page) || 1));
-const pageCount = computed(() => Math.ceil((data.value?.total || 0) / 12));
+const page = computed(() => {
+  const number = Number(route.query.page);
+  return Number.isSafeInteger(number) && number > 0
+    ? Math.min(number, 10000)
+    : 1;
+});
+const showHome = computed(
+  () =>
+    route.path === "/" &&
+    !q.value &&
+    !genre.value &&
+    page.value === 1 &&
+    !route.query.yearFrom &&
+    !route.query.yearTo &&
+    !route.query.maxRuntime,
+);
+
+// Each section owns its pending request and retries. Reuse a completed home
+// section while browsing this view, but never display old filter results.
+function useCatalogRequest<T>(path: () => string | undefined) {
+  const data = shallowRef<T>(),
+    error = ref(""),
+    attempt = ref(0);
+  let loaded: string | undefined;
+  watch(
+    [path, attempt],
+    async ([url], _, onCleanup) => {
+      if (!url || loaded === url) return;
+      loaded = undefined;
+      data.value = undefined;
+      error.value = "";
+      const request = new AbortController();
+      const timer = window.setTimeout(() => {
+        request.abort();
+        error.value = "请求超时，请稍后重试";
+      }, 15000);
+      onCleanup(() => {
+        window.clearTimeout(timer);
+        request.abort();
+      });
+      try {
+        const result = await api<T>(url, { signal: request.signal });
+        if (request.signal.aborted) return;
+        loaded = url;
+        data.value = result;
+      } catch (e) {
+        if (!request.signal.aborted) error.value = (e as Error).message;
+      } finally {
+        window.clearTimeout(timer);
+      }
+    },
+    { immediate: true },
+  );
+  return { data, error, retry: () => attempt.value++ };
+}
+const {
+  data,
+  error,
+  retry: load,
+} = useCatalogRequest<MoviePage>(() => {
+  if (route.path !== "/") return;
+  const params = new URLSearchParams({
+    q: q.value,
+    genre: genre.value,
+    sort: sort.value,
+    page: String(page.value),
+    size: "12",
+    yearFrom: String(route.query.yearFrom || 0),
+    yearTo: String(route.query.yearTo || 0),
+    maxRuntime: String(route.query.maxRuntime || 0),
+  });
+  return `/movies?${params}`;
+});
+const {
+  data: picks,
+  error: featuredError,
+  retry: retryFeatured,
+} = useCatalogRequest<Movie[]>(() =>
+  showHome.value ? "/movies/featured" : undefined,
+);
+const featured = computed(() => picks.value?.[0]);
+const {
+  data: topics,
+  error: topicsError,
+  retry: retryTopics,
+} = useCatalogRequest<CatalogTopic[]>(() =>
+  showHome.value ? "/topics" : undefined,
+);
+const pageCount = computed(() =>
+  data.value ? Math.ceil(data.value.total / data.value.size) : 0,
+);
+const outOfRange = computed(
+  () => !!data.value && data.value.page > Math.max(1, pageCount.value),
+);
+watch(outOfRange, (expired) => {
+  if (!expired) return;
+  void router.replace({
+    query: {
+      ...route.query,
+      page: pageCount.value > 1 ? String(pageCount.value) : undefined,
+    },
+    hash: route.hash,
+  });
+});
 const pageItems = computed(() => {
   const total = pageCount.value;
   if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
@@ -68,24 +163,6 @@ const pageItems = computed(() => {
     return [1, "start-gap", total - 4, total - 3, total - 2, total - 1, total];
   return [1, "start-gap", current - 1, current, current + 1, "end-gap", total];
 });
-let controller: AbortController | undefined;
-async function load() {
-  controller?.abort();
-  const current = new AbortController();
-  controller = current;
-  loading.value = true;
-  error.value = "";
-  try {
-    data.value = await api<MoviePage>(
-      `/movies?${new URLSearchParams({ q: q.value, genre: genre.value, sort: sort.value, page: String(page.value), size: "12", yearFrom: String(route.query.yearFrom || 0), yearTo: String(route.query.yearTo || 0), maxRuntime: String(route.query.maxRuntime || 0) })}`,
-      { signal: current.signal },
-    );
-  } catch (e) {
-    if ((e as Error).name !== "AbortError") error.value = (e as Error).message;
-  } finally {
-    if (!current.signal.aborted) loading.value = false;
-  }
-}
 function filter(key: string, value: string) {
   const query = { ...route.query, [key]: value || undefined };
   if (key !== "page") delete query.page;
@@ -102,18 +179,6 @@ async function saveHero() {
     saving.value = false;
   }
 }
-watch(() => route.fullPath, load, { immediate: true });
-onBeforeUnmount(() => controller?.abort());
-onMounted(async () => {
-  api<CatalogTopic[]>("/topics")
-    .then((result) => (topics.value = result))
-    .catch(() => {});
-  try {
-    featured.value = (await api<Movie[]>("/movies/featured"))[0] || null;
-  } catch {
-    /* Catalog request owns the visible connection error. */
-  }
-});
 </script>
 <template>
   <div class="page-container discover-page">
@@ -123,16 +188,12 @@ onMounted(async () => {
       </p>
       <span class="intro-note">给生活，留两个小时。</span>
     </div>
+    <p v-if="showHome && featuredError" class="undo-note" role="status">
+      暂时无法加载本期甄选。
+      <button class="text-link" @click="retryFeatured">重试甄选</button>
+    </p>
     <section
-      v-if="
-        featured &&
-        !q &&
-        !genre &&
-        !route.query.yearFrom &&
-        !route.query.yearTo &&
-        !route.query.maxRuntime &&
-        page === 1
-      "
+      v-else-if="showHome && featured"
       class="hero"
       aria-label="本期甄选"
     >
@@ -162,7 +223,11 @@ onMounted(async () => {
         <div class="hero-buttons">
           <RouterLink :to="`/movie/${featured.id}`" class="button primary"
             >探索这部电影<Icon name="ArrowUpRight" :size="18" /></RouterLink
-          ><button class="button glass" :disabled="saving" @click="saveHero">
+          ><button
+            class="button glass"
+            :disabled="saving || libraryUnavailable"
+            @click="saveHero"
+          >
             <Icon
               :name="movieStatus(featured.id) ? 'Check' : 'Plus'"
               :size="18"
@@ -183,16 +248,12 @@ onMounted(async () => {
       </div>
     </section>
 
+    <p v-if="showHome && topicsError" class="undo-note" role="status">
+      暂时无法加载电影专题。
+      <button class="text-link" @click="retryTopics">重试专题</button>
+    </p>
     <section
-      v-if="
-        topics.length &&
-        !q &&
-        !genre &&
-        page === 1 &&
-        !route.query.yearFrom &&
-        !route.query.yearTo &&
-        !route.query.maxRuntime
-      "
+      v-else-if="showHome && topics?.length"
       class="catalog-topics"
       aria-label="电影专题"
     >
@@ -293,7 +354,7 @@ onMounted(async () => {
         <button class="button secondary" @click="load">重新加载</button>
       </div>
       <div
-        v-else-if="loading"
+        v-else-if="!data || outOfRange"
         class="movie-grid"
         aria-label="正在加载电影"
         aria-busy="true"
@@ -303,7 +364,7 @@ onMounted(async () => {
           <span></span><small></small>
         </div>
       </div>
-      <div v-else-if="!data?.items.length" class="empty-state">
+      <div v-else-if="!data.items.length" class="empty-state">
         <Icon name="Search" :size="36" />
         <h3>还没找到这部电影</h3>
         <p>试试其他片名、导演，或者换一种类型。</p>
@@ -317,7 +378,7 @@ onMounted(async () => {
           :index="i"
         />
       </div>
-      <div v-if="pageCount > 1 && !error" class="pagination">
+      <div v-if="pageCount > 1 && !outOfRange" class="pagination">
         <span>每一页，都有新的相遇。</span>
         <div>
           <button

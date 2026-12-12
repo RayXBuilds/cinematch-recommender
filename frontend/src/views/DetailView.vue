@@ -1,34 +1,49 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, ref, shallowRef, watch } from "vue";
 import { useRoute } from "vue-router";
 import { api } from "../api";
 import {
   user,
-  library,
+  libraryUnavailable,
   authOpen,
   loadLibrary,
   movieStatus,
   requireUser,
   notify,
 } from "../state";
-import type { Movie } from "../types";
+import type { Movie, Review } from "../types";
 import MovieCard from "../components/MovieCard.vue";
 import Icon from "../components/Icon.vue";
 import CollectionPicker from "../components/CollectionPicker.vue";
 const collectionMovies = ref<number[]>([]);
 import { ratingLabel, sourceNote } from "../movieSource";
 const route = useRoute();
-const movie = ref<Movie>(),
-  related = ref<Movie[]>([]),
-  reviews = ref<{ displayName: string; stars: number; body: string }[]>([]);
+const movie = ref<Movie>();
+type PublicReview = { displayName: string; stars: number; body: string };
+const {
+  items: reviews,
+  failed: reviewsFailed,
+  retry: refreshReviews,
+} = useMovieList<PublicReview>("reviews");
+const {
+  items: related,
+  failed: relatedFailed,
+  retry: refreshRelated,
+} = useMovieList<Movie>("related");
 const loading = ref(true),
   error = ref(""),
   stars = ref(0),
   body = ref(""),
+  reviewReady = ref(false),
+  reviewError = ref(""),
+  reviewAttempt = ref(0),
   submitting = ref(false),
   saving = ref(false);
 const removed = ref<"WATCHLIST" | "WATCHED" | null>(null);
 const status = computed(() => movie.value && movieStatus(movie.value.id));
+const statusDisabled = computed(
+  () => saving.value || submitting.value || libraryUnavailable.value,
+);
 const starsText = [
   "点击星星，留下你的评分",
   "不太喜欢",
@@ -37,54 +52,79 @@ const starsText = [
   "很喜欢",
   "值得珍藏",
 ];
-let controller: AbortController | undefined;
-async function load() {
-  controller?.abort();
-  const current = new AbortController();
-  controller = current;
-  loading.value = true;
-  error.value = "";
-  movie.value = undefined;
-  removed.value = null;
-  try {
-    const id = route.params.id;
-    const result = await Promise.all([
-      api<Movie>(`/movies/${id}`, { signal: current.signal }),
-      api<Movie[]>(`/movies/${id}/related`, { signal: current.signal }),
-      api<typeof reviews.value>(`/movies/${id}/reviews`, {
-        signal: current.signal,
-      }),
-    ]);
-    [movie.value, related.value, reviews.value] = result;
-    document.title = `${movie.value.title} · CineMatch`;
-  } catch (e) {
-    if ((e as Error).name !== "AbortError") error.value = (e as Error).message;
-  } finally {
-    if (!current.signal.aborted) loading.value = false;
-  }
-}
-watch(() => route.params.id, load, { immediate: true });
-watch(
-  [() => route.params.id, () => library.reviews],
-  async () => {
-    const r = library.reviews.find(
-      (x) => x.movieId === Number(route.params.id),
-    );
-    stars.value = r?.stars || 0;
-    body.value = r?.body || "";
-    if (user.value) {
-      const id = Number(route.params.id);
+// A slow public feed must not block the film, personal draft or a successful save.
+function useMovieList<T>(section: "related" | "reviews") {
+  const items = shallowRef<T[]>([]),
+    failed = ref(false),
+    attempt = ref(0);
+  watch(
+    [() => route.params.id, attempt],
+    async ([id], _, onCleanup) => {
+      const request = new AbortController();
+      onCleanup(() => request.abort());
+      items.value = [];
+      failed.value = false;
+      if (!id) return;
       try {
-        const own = await api<{ stars: number; body: string }>(
-          `/me/reviews/${id}`,
-        );
-        if (id === Number(route.params.id) && user.value) {
-          stars.value = own.stars;
-          body.value = own.body;
-        }
-      } catch (e) {
-        if ((e as Error).name !== "AbortError") notify((e as Error).message);
+        const result = await api<T[]>(`/movies/${id}/${section}`, {
+          signal: request.signal,
+        });
+        if (!request.signal.aborted) items.value = result;
+      } catch {
+        if (!request.signal.aborted) failed.value = true;
       }
+    },
+    { immediate: true },
+  );
+  return { items, failed, retry: () => attempt.value++ };
+}
+watch(
+  () => route.params.id,
+  async (id, _, onCleanup) => {
+    const current = new AbortController();
+    onCleanup(() => current.abort());
+    loading.value = true;
+    error.value = "";
+    movie.value = undefined;
+    removed.value = null;
+    if (!id) return;
+    try {
+      const result = await api<Movie>(`/movies/${id}`, {
+        signal: current.signal,
+      });
+      if (current.signal.aborted) return;
+      movie.value = result;
+      document.title = `${result.title} · CineMatch`;
+    } catch (e) {
+      if (!current.signal.aborted) error.value = (e as Error).message;
+    } finally {
+      if (!current.signal.aborted) loading.value = false;
+    }
+  },
+  { immediate: true },
+);
+// A library refresh contains only rating summaries. It must never reset the draft.
+watch(
+  [() => route.params.id, () => user.value?.id, reviewAttempt],
+  async ([id, owner], _, onCleanup) => {
+    reviewReady.value = false;
+    reviewError.value = "";
+    stars.value = 0;
+    body.value = "";
+    if (!owner || !id) return;
+    const request = new AbortController();
+    onCleanup(() => request.abort());
+    try {
+      const own = await api<Review>(`/me/reviews/${id}`, {
+        signal: request.signal,
+      });
+      if (request.signal.aborted) return;
+      stars.value = own.stars;
+      body.value = own.body;
+      reviewReady.value = true;
+    } catch (e) {
+      if (!request.signal.aborted && (e as Error).name !== "AbortError")
+        reviewError.value = (e as Error).message || "请稍后重试";
     }
   },
   { immediate: true },
@@ -94,8 +134,7 @@ watch(
   () => (removed.value = null),
 );
 async function setStatus(next: "WATCHLIST" | "WATCHED" | null) {
-  if (!movie.value || saving.value || submitting.value || !requireUser())
-    return;
+  if (!movie.value || statusDisabled.value || !requireUser()) return;
   const id = movie.value.id,
     owner = user.value?.id,
     previous = movieStatus(id);
@@ -106,8 +145,8 @@ async function setStatus(next: "WATCHLIST" | "WATCHED" | null) {
       ...(next ? { body: JSON.stringify({ status: next }) } : {}),
     });
     await loadLibrary();
-    if (movie.value?.id === id && user.value?.id === owner)
-      removed.value = next ? null : previous || null;
+    if (movie.value?.id !== id || user.value?.id !== owner) return;
+    removed.value = next ? null : previous || null;
     notify(
       next === "WATCHED"
         ? "已标记看过，可以继续留下评分"
@@ -116,25 +155,38 @@ async function setStatus(next: "WATCHLIST" | "WATCHED" | null) {
           : "已移出片单，评分和短评保留",
     );
   } catch (e) {
-    notify((e as Error).message);
+    if ((e as Error).name !== "AbortError" && owner === user.value?.id)
+      notify((e as Error).message);
   } finally {
     saving.value = false;
   }
 }
 async function submitReview() {
-  if (!movie.value || !stars.value || saving.value || submitting.value) return;
+  if (
+    !user.value ||
+    !movie.value ||
+    !reviewReady.value ||
+    !stars.value ||
+    saving.value ||
+    submitting.value
+  )
+    return;
+  const id = movie.value.id,
+    owner = user.value.id;
   submitting.value = true;
   try {
-    await api(`/me/reviews/${movie.value.id}`, {
+    await api(`/me/reviews/${id}`, {
       method: "PUT",
       body: JSON.stringify({ stars: stars.value, body: body.value }),
     });
     await loadLibrary();
+    if (movie.value?.id !== id || user.value?.id !== owner) return;
     removed.value = null;
-    reviews.value = await api(`/movies/${movie.value.id}/reviews`);
+    refreshReviews();
     notify("评分已保存，也为你标记了「看过」");
   } catch (e) {
-    notify((e as Error).message);
+    if ((e as Error).name !== "AbortError" && owner === user.value?.id)
+      notify((e as Error).message);
   } finally {
     submitting.value = false;
   }
@@ -189,7 +241,7 @@ async function submitReview() {
               class="button full-width"
               :class="status === 'WATCHLIST' ? 'primary' : 'secondary'"
               :aria-pressed="status === 'WATCHLIST'"
-              :disabled="saving || submitting"
+              :disabled="statusDisabled"
               @click="setStatus('WATCHLIST')"
             >
               <Icon name="Bookmark" :size="17" />{{
@@ -200,7 +252,7 @@ async function submitReview() {
               class="button full-width"
               :class="status === 'WATCHED' ? 'primary' : 'secondary'"
               :aria-pressed="status === 'WATCHED'"
-              :disabled="saving || submitting"
+              :disabled="statusDisabled"
               @click="setStatus('WATCHED')"
             >
               <Icon name="Check" :size="17" />{{
@@ -210,7 +262,7 @@ async function submitReview() {
             <button
               v-if="status"
               class="text-link detail-remove"
-              :disabled="saving || submitting"
+              :disabled="statusDisabled"
               @click="setStatus(null)"
             >
               <Icon name="Trash2" :size="13" />移出片单
@@ -218,7 +270,7 @@ async function submitReview() {
             <button
               v-if="removed"
               class="text-link"
-              :disabled="saving || submitting"
+              :disabled="statusDisabled"
               @click="setStatus(removed)"
             >
               撤销移出片单
@@ -274,6 +326,19 @@ async function submitReview() {
               <Icon name="Clapperboard" :size="28" />
             </div>
             <form v-if="user" @submit.prevent="submitReview">
+              <p v-if="reviewError" class="form-error" role="alert">
+                无法读取你的短评。{{ reviewError }}
+                <button
+                  type="button"
+                  class="text-link"
+                  @click="reviewAttempt++"
+                >
+                  重试加载短评
+                </button>
+              </p>
+              <p v-else-if="!reviewReady" class="muted small" role="status">
+                正在读取你的观影记录…
+              </p>
               <div class="star-picker" role="group" aria-label="我的电影评分">
                 <button
                   v-for="n in 5"
@@ -282,6 +347,7 @@ async function submitReview() {
                   :class="{ filled: n <= stars }"
                   :aria-label="`${n} 星`"
                   :aria-pressed="stars === n"
+                  :disabled="!reviewReady || submitting"
                   @click="stars = n"
                 >
                   <Icon name="Star" :size="29" /></button
@@ -291,6 +357,7 @@ async function submitReview() {
               ><textarea
                 id="review-body"
                 v-model="body"
+                :disabled="!reviewReady || submitting"
                 maxlength="2000"
                 rows="3"
                 placeholder="哪一个瞬间，留在了你的心里？（短评选填）"
@@ -299,7 +366,7 @@ async function submitReview() {
                 <span>{{ body.length }} / 2000</span
                 ><button
                   class="button primary"
-                  :disabled="!stars || submitting || saving"
+                  :disabled="!reviewReady || !stars || submitting || saving"
                 >
                   {{ submitting ? "保存中…" : "保存观影记录"
                   }}<Icon name="ArrowRight" :size="16" />
@@ -313,7 +380,13 @@ async function submitReview() {
               </button>
             </div>
           </section>
-          <section v-if="reviews.length" class="community-reviews">
+          <p v-if="reviewsFailed" class="muted" role="status">
+            暂时无法加载社区短评。
+            <button type="button" class="text-link" @click="refreshReviews">
+              重试社区短评
+            </button>
+          </p>
+          <section v-else-if="reviews.length" class="community-reviews">
             <h2>
               银幕之外的回声
               <span class="muted small">{{ reviews.length }} 条短评</span>
@@ -334,7 +407,13 @@ async function submitReview() {
           </section>
         </div>
       </div>
-      <section v-if="related.length" class="related-section">
+      <p v-if="relatedFailed" class="muted" role="status">
+        暂时无法加载相似电影。
+        <button type="button" class="text-link" @click="refreshRelated">
+          重试相似电影
+        </button>
+      </p>
+      <section v-else-if="related.length" class="related-section">
         <div class="section-heading">
           <div>
             <p class="eyebrow">THE STORY CONTINUES</p>

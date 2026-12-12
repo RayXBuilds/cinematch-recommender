@@ -142,26 +142,44 @@ public class CollectionService {
   public void add(long user, String id, List<Long> movies) {
     lock(user, id);
     Set<Long> added = new LinkedHashSet<>(movies);
-    List<Long> existing =
-        jdbc.queryForList(
-            "SELECT movie_id FROM collection_movies WHERE collection_id=?", Long.class, id);
-    added.removeAll(existing);
-    if (existing.size() + added.size() > 1000)
-      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "每个自定义片单最多 1000 部电影");
-    for (long movie : added)
-      if (jdbc.queryForObject("SELECT COUNT(*) FROM movies WHERE id=?", Long.class, movie) == 0)
-        throw new ResponseStatusException(HttpStatus.NOT_FOUND, "电影不存在，未修改片单");
-    int position =
+    if (added.isEmpty()) return;
+    var params = new ArrayList<Object>();
+    params.add(id);
+    params.addAll(added);
+    // Validate the whole request in one pass, preserving input order for the new entries.
+    record Membership(long movieId, boolean present) {}
+    var matches =
+        jdbc.query(
+            "SELECT m.id, cm.movie_id FROM movies m LEFT JOIN collection_movies cm"
+                + " ON cm.collection_id=? AND cm.movie_id=m.id WHERE m.id IN ("
+                + String.join(",", Collections.nCopies(added.size(), "?"))
+                + ")",
+            (r, n) -> new Membership(r.getLong(1), r.getObject(2) != null),
+            params.toArray());
+    if (matches.size() != added.size())
+      throw new ResponseStatusException(HttpStatus.NOT_FOUND, "电影不存在，未修改片单");
+    for (var match : matches) if (match.present()) added.remove(match.movieId());
+    if (added.isEmpty()) return;
+
+    record Size(int count, int lastPosition) {}
+    var size =
         jdbc.queryForObject(
-            "SELECT COALESCE(MAX(position),0) FROM collection_movies WHERE collection_id=?",
-            Integer.class,
+            "SELECT COUNT(*), COALESCE(MAX(position),0) FROM collection_movies WHERE collection_id=?",
+            (r, n) -> new Size(r.getInt(1), r.getInt(2)),
             id);
-    for (long movie : added)
-      jdbc.update(
-          "INSERT INTO collection_movies(collection_id,movie_id,position) VALUES(?,?,?)",
-          id,
-          movie,
-          ++position);
+    if (size.count() + added.size() > 1000)
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "每个自定义片单最多 1000 部电影");
+    int position = size.lastPosition();
+    var values = new ArrayList<Object>(added.size() * 3);
+    for (long movie : added) {
+      values.add(id);
+      values.add(movie);
+      values.add(++position);
+    }
+    jdbc.update(
+        "INSERT INTO collection_movies(collection_id,movie_id,position) VALUES "
+            + String.join(",", Collections.nCopies(added.size(), "(?,?,?)")),
+        values.toArray());
     touch(id);
   }
 
@@ -191,23 +209,39 @@ public class CollectionService {
   @Transactional
   public void move(long user, String id, long movie, String direction) {
     lock(user, id);
-    List<Long> ordered =
+    var positions =
         jdbc.queryForList(
-            "SELECT movie_id FROM collection_movies WHERE collection_id=? ORDER BY"
-                + " position,movie_id",
-            Long.class,
-            id);
-    int index = ordered.indexOf(movie);
-    if (index < 0) throw missing();
-    int next = index + (direction.equals("up") ? -1 : 1);
-    if (next < 0 || next >= ordered.size()) return;
-    Collections.swap(ordered, index, next);
-    for (int i = 0; i < ordered.size(); i++)
-      jdbc.update(
-          "UPDATE collection_movies SET position=? WHERE collection_id=? AND movie_id=?",
-          i + 1,
-          id,
-          ordered.get(i));
+            "SELECT position FROM collection_movies WHERE collection_id=? AND movie_id=? FOR UPDATE",
+            Integer.class,
+            id,
+            movie);
+    if (positions.isEmpty()) throw missing();
+    int current = positions.getFirst();
+    // Removing a movie leaves a gap. Seek the actual neighbor using idx_collection_order.
+    String seek =
+        direction.equals("up")
+            ? "position < ? ORDER BY position DESC, movie_id DESC"
+            : "position > ? ORDER BY position, movie_id";
+    record Neighbor(long movieId, int position) {}
+    var neighbors =
+        jdbc.query(
+            "SELECT movie_id, position FROM collection_movies WHERE collection_id=? AND "
+                + seek
+                + " LIMIT 1 FOR UPDATE",
+            (r, n) -> new Neighbor(r.getLong(1), r.getInt(2)),
+            id,
+            current);
+    if (neighbors.isEmpty()) return;
+    var neighbor = neighbors.getFirst();
+    jdbc.update(
+        "UPDATE collection_movies SET position=CASE WHEN movie_id=? THEN ? ELSE ? END"
+            + " WHERE collection_id=? AND movie_id IN (?,?)",
+        movie,
+        neighbor.position(),
+        current,
+        id,
+        movie,
+        neighbor.movieId());
     touch(id);
   }
 }

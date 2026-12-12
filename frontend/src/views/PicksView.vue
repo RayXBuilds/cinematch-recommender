@@ -2,8 +2,16 @@
 import { computed, ref, watch, onUnmounted } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api } from "../api";
-import { user, ready, library, authOpen, notify } from "../state";
-import type { Pick } from "../types";
+import {
+  user,
+  ready,
+  library,
+  libraryLoading,
+  libraryRevision,
+  authOpen,
+  notify,
+} from "../state";
+import type { Pick, RecommendationPage } from "../types";
 import { MOVIE_GENRES } from "../genres";
 import Icon from "../components/Icon.vue";
 import RecommendationLab from "../components/RecommendationLab.vue";
@@ -30,16 +38,20 @@ const maxRuntime = computed(() =>
     ? Number(route.query.maxRuntime)
     : 0,
 );
-const batches = ref<Pick[][]>([]),
+const batches = ref<RecommendationPage[]>([]),
   batch = ref(0),
   error = ref(""),
   loading = ref(false),
   exhausted = ref(false),
   expanded = ref(false),
-  dismissing = ref<number | null>(null);
-const picks = computed(() => batches.value[batch.value] || []);
+  pendingFeedback = ref<number>(),
+  undo = ref<Pick>();
+const current = computed(() => batches.value[batch.value]);
+const picks = computed(() => current.value?.picks ?? []);
 const seen = computed(() => [
-  ...new Set(batches.value.flatMap((group) => group.map((p) => p.movie.id))),
+  ...new Set(
+    batches.value.flatMap((group) => group.picks.map((p) => p.movie.id)),
+  ),
 ]);
 const preferenceCount = computed(
   () =>
@@ -57,8 +69,6 @@ const canNext = computed(
 let controller: AbortController | undefined;
 async function load(reset = false) {
   controller?.abort();
-  const request = new AbortController();
-  controller = request;
   if (reset) {
     batches.value = [];
     batch.value = 0;
@@ -66,6 +76,10 @@ async function load(reset = false) {
   }
   loading.value = true;
   error.value = "";
+  // Login updates identity first, then the library. Clear old data immediately and fetch once.
+  if (!ready.value || libraryLoading.value) return;
+  const request = new AbortController();
+  controller = request;
   try {
     const params = new URLSearchParams({
       mode: mode.value,
@@ -73,14 +87,20 @@ async function load(reset = false) {
       maxRuntime: String(maxRuntime.value),
       exclude: seen.value.join(","),
     });
-    const result = await api<Pick[]>(`/recommendations?${params}`, {
-      signal: request.signal,
-    });
+    const result = await api<RecommendationPage>(
+      `/recommendations/page?${params}`,
+      {
+        signal: request.signal,
+      },
+    );
     if (request.signal.aborted) return;
-    if (result.length) {
+    // An empty first page still carries the fingerprint. An empty next page
+    // leaves the displayed cards and their matching model snapshot intact.
+    if (result.picks.length || !batches.value.length) {
       batches.value.push(result);
       batch.value = batches.value.length - 1;
-    } else exhausted.value = true;
+    }
+    exhausted.value = !result.picks.length;
   } catch (e) {
     if (!request.signal.aborted) error.value = (e as Error).message;
   } finally {
@@ -105,36 +125,76 @@ function clearFilters() {
     query: { mode: mode.value === "explore" ? "explore" : undefined },
   });
 }
-async function dismiss(id: number) {
-  dismissing.value = id;
+let feedback: AbortController | undefined;
+function clearFeedback() {
+  feedback?.abort();
+  feedback = undefined;
+  pendingFeedback.value = undefined;
+  undo.value = undefined;
+}
+async function changeFeedback(pick: Pick, method: "PUT" | "DELETE") {
+  const owner = user.value?.id;
+  if (!owner || feedback) return;
+  const request = new AbortController();
+  feedback = request;
+  pendingFeedback.value = pick.movie.id;
+  // Only the original card can identify which recommendation prompted a dismissal.
+  const query =
+    method === "PUT" && pick.requestId
+      ? "?" + new URLSearchParams({ requestId: pick.requestId })
+      : "";
   try {
-    await api(`/me/feedback/${id}`, { method: "PUT" });
-    notify("已隐藏，可在个人中心恢复推荐");
-    await load(true);
+    await api(`/me/feedback/${pick.movie.id}${query}`, {
+      method,
+      signal: request.signal,
+    });
+    if (request.signal.aborted || owner !== user.value?.id) return;
+    undo.value = method === "PUT" ? pick : undefined;
+    if (method === "DELETE") notify("已撤销隐藏");
+    // A new page read can be cancelled by an immediate undo.
+    void load(true);
   } catch (e) {
-    notify((e as Error).message);
+    if (!request.signal.aborted && (e as Error).name !== "AbortError")
+      notify((e as Error).message);
   } finally {
-    dismissing.value = null;
+    if (feedback === request) {
+      feedback = undefined;
+      pendingFeedback.value = undefined;
+    }
   }
 }
 watch(
   [
+    () => user.value?.id,
+    mode,
+    () => selectedGenres.value.join(","),
+    maxRuntime,
+  ],
+  clearFeedback,
+);
+watch(
+  [
     ready,
     () => user.value?.id,
-    () => route.fullPath,
-    () => library.entries,
-    () => library.reviews,
+    mode,
+    () => selectedGenres.value.join(","),
+    maxRuntime,
+    libraryLoading,
+    () => user.value && libraryRevision.value,
   ],
   () => {
     if (ready.value) void load(true);
   },
   { immediate: true },
 );
-onUnmounted(() => controller?.abort());
+onUnmounted(() => {
+  controller?.abort();
+  clearFeedback();
+});
 </script>
 <template>
   <div class="page-container inner-page picks-page">
-    <RecommendationLab />
+    <RecommendationLab :status="current?.status" />
     <section class="recommendation-controls" aria-label="本次推荐设置">
       <div class="recommendation-control-top">
         <div>
@@ -255,7 +315,7 @@ onUnmounted(() => controller?.abort());
         </h2>
       </div>
       <span class="muted small"
-        >{{ picks.length }} 部电影<span v-if="batches.length">
+        >{{ picks.length }} 部电影<span v-if="picks.length">
           · 第 {{ batch + 1 }} 组</span
         ></span
       >
@@ -308,16 +368,16 @@ onUnmounted(() => controller?.abort());
           ><button
             v-if="user"
             class="dismiss-pick"
-            :disabled="dismissing !== null || loading"
+            :disabled="pendingFeedback !== undefined || loading"
             :aria-label="`不再推荐《${pick.movie.title}》`"
-            @click="dismiss(pick.movie.id)"
+            @click="changeFeedback(pick, 'PUT')"
           >
-            {{ dismissing === pick.movie.id ? "正在调整…" : "不再推荐" }}
+            {{ pendingFeedback === pick.movie.id ? "正在调整…" : "不再推荐" }}
           </button>
         </div>
       </div>
     </div>
-    <div v-if="batches.length" class="recommendation-pagination">
+    <div v-if="picks.length" class="recommendation-pagination">
       <p role="status">
         {{
           loading
@@ -332,13 +392,16 @@ onUnmounted(() => controller?.abort());
       <div>
         <button
           class="button secondary"
-          :disabled="loading || batch === 0"
-          @click="batch--"
+          :disabled="loading || pendingFeedback !== undefined || batch === 0"
+          @click="
+            batch--;
+            error = '';
+          "
         >
           <Icon name="ChevronLeft" :size="16" />上一组</button
         ><button
           class="button primary"
-          :disabled="!canNext || dismissing !== null"
+          :disabled="!canNext || pendingFeedback !== undefined"
           @click="next"
         >
           {{ loading ? "挑选中…" : "换一组"
@@ -346,12 +409,30 @@ onUnmounted(() => controller?.abort());
         ><button
           v-if="exhausted || seen.length >= 120"
           class="text-link"
-          :disabled="loading"
+          :disabled="loading || pendingFeedback !== undefined"
           @click="load(true)"
         >
           重新开始
         </button>
       </div>
+    </div>
+    <div v-if="undo" class="undo-note recommendation-undo" role="status">
+      <span>已隐藏《{{ undo.movie.title }}》</span>
+      <button
+        class="text-link"
+        :disabled="pendingFeedback !== undefined"
+        @click="changeFeedback(undo, 'DELETE')"
+      >
+        {{ pendingFeedback === undo.movie.id ? "恢复中…" : "撤销隐藏" }}
+      </button>
+      <button
+        class="icon-button"
+        aria-label="关闭隐藏提示"
+        :disabled="pendingFeedback !== undefined"
+        @click="undo = undefined"
+      >
+        <Icon name="X" :size="15" />
+      </button>
     </div>
   </div>
 </template>

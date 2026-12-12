@@ -40,16 +40,7 @@ public class LibraryQueryController {
     long id = user(p);
     // Only identifiers and stars needed by cards; full texts and movie metadata are paged.
     return Map.of(
-        "entries",
-        library.entries(id),
-        "reviews",
-        jdbc.query(
-            "SELECT movie_id,stars FROM reviews WHERE user_id=? ORDER BY updated_at DESC,movie_id"
-                + " DESC",
-            (r, n) -> new LibraryMapper.Review(r.getLong(1), r.getInt(2), ""),
-            id),
-        "movies",
-        List.of());
+        "entries", library.entries(id), "reviews", library.ratingSummaries(id), "movies", List.of());
   }
 
   @GetMapping("/reviews/{movie}")

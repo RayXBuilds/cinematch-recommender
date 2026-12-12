@@ -15,6 +15,7 @@ class MySqlApiIntegrationTest extends ApiIntegrationTest {
 
   @DynamicPropertySource
   static void database(DynamicPropertyRegistry registry) {
+    registry.add("app.session.jdbc-enabled", () -> true);
     registry.add("spring.datasource.url", MYSQL::getJdbcUrl);
     registry.add("spring.datasource.username", MYSQL::getUsername);
     registry.add("spring.datasource.password", MYSQL::getPassword);

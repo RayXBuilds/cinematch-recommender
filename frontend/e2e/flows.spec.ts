@@ -312,6 +312,122 @@ test("切换账号后延迟响应不能恢复前一用户的片单", async ({ pa
   ).toHaveCount(0);
 });
 
+test("管理员可隐藏并恢复电影，永久删除需要二次确认", async ({ page }) => {
+  const request = page.request;
+  await login(request, "e2e_admin", "E2e-only-password-842!");
+  const title = "测试展示" + randomUUID().slice(0, 6);
+  await mutation(request, "/admin/movies", "POST", {
+    title,
+    originalTitle: title,
+    releaseYear: 2025,
+    genres: "剧情,灾难",
+    runtime: 90,
+    rating: 8,
+    ratingCount: 0,
+    director: "导演",
+    country: "中国",
+    synopsis: "管理测试用电影",
+    posterUrl: "/images/placeholder.svg",
+    backdropUrl: "/images/placeholder.svg",
+    featured: false,
+  });
+  const url = "/api/movies?" + new URLSearchParams({ q: title, genre: "灾难" });
+  const results = async () => (await (await request.get(url)).json()).items;
+  const [{ id }] = await results();
+  await page.goto("/admin");
+  await page.getByLabel("管理片库搜索").fill(title);
+  await page.getByLabel("执行管理搜索").click();
+  const hide = page.getByRole("button", { name: `隐藏《${title}》` });
+  await hide.click();
+  await expect(hide).toHaveCount(0);
+  expect(await results()).toHaveLength(0);
+  await page.getByRole("button", { name: "已隐藏", exact: true }).click();
+  const remove = page.getByRole("button", { name: `永久删除《${title}》` });
+  await remove.click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "取消" }).click();
+  await page.getByRole("button", { name: `恢复展示《${title}》` }).click();
+  await expect(remove).toHaveCount(0);
+  expect((await results())[0].id).toBe(id);
+  await page.getByRole("button", { name: "展示中", exact: true }).click();
+  await hide.click();
+  await expect(hide).toHaveCount(0);
+  await page.getByRole("button", { name: "已隐藏", exact: true }).click();
+  await remove.click();
+  await dialog.getByRole("button", { name: "确认永久删除" }).click();
+  await expect(dialog).not.toBeVisible();
+  expect((await request.get(`/api/movies/${id}`)).status()).toBe(404);
+  await noOverflow(page);
+});
+
+test("模型版本按单片评分人数展示分布，兼容旧版本和失败任务", async ({
+  page,
+}) => {
+  await login(page.request, "e2e_admin", "E2e-only-password-842!");
+  const legacy = {
+    id: randomUUID(),
+    dataset: "legacy",
+    status: "READY",
+    active: false,
+    createdAt: new Date().toISOString(),
+    iteration: 15,
+    parameters: { rank: 16, iterations: 15, regularization: 0.1, seed: 42 },
+    summary: { ratings: 80, mappedItems: 6, trainingMillis: 512 },
+  };
+  const current = {
+    ...legacy,
+    id: randomUUID(),
+    dataset: "latest",
+    active: true,
+    summary: {
+      ...legacy.summary,
+      mappedSupport: {
+        oneToFour: 2,
+        fiveToNine: 2,
+        tenToNineteen: 0,
+        twentyPlus: 2,
+        median: 6.5,
+      },
+    },
+  };
+  const failed = {
+    ...legacy,
+    id: randomUUID(),
+    dataset: "failed",
+    status: "FAILED",
+    summary: {},
+    error: "训练失败样例",
+  };
+  await page.route("**/api/admin/recommender/models", (route) =>
+    route.fulfill({ json: [current, legacy, failed] }),
+  );
+  await page.goto("/admin");
+  await page.getByRole("button", { name: "推荐模型", exact: true }).click();
+  const versions = page.locator(".model-version");
+  const distribution = versions
+    .filter({ hasText: "latest" })
+    .getByRole("figure");
+  await expect(distribution).toContainText("中位数 6.5 人");
+  await expect(distribution.locator("dt")).toHaveText([
+    "1–4 人",
+    "5–9 人",
+    "10–19 人",
+    "20 人及以上",
+  ]);
+  await expect(distribution.locator("dd")).toHaveText([
+    "2 部",
+    "2 部",
+    "0 部",
+    "2 部",
+  ]);
+  await expect(versions.filter({ hasText: "legacy" })).toContainText(
+    "该版本未记录单片评分人数分布",
+  );
+  await expect(versions.filter({ hasText: "训练失败样例" })).toHaveCount(1);
+  await expect(versions.getByRole("figure")).toHaveCount(1);
+  await noOverflow(page);
+});
+
 test("训练版本启用、观影指纹与即时协同推荐", async ({ page }, testInfo) => {
   test.setTimeout(90000);
   const request = page.request;
@@ -335,6 +451,9 @@ test("训练版本启用、观影指纹与即时协同推荐", async ({ page }, 
   await expect(version.getByText("训练完成", { exact: true })).toBeVisible({
     timeout: 25000,
   });
+  await expect(version.getByRole("figure")).toContainText(
+    "训练时每部映射电影的评分人数",
+  );
   await version
     .getByRole("button", { name: "启用此版本", exact: true })
     .click();

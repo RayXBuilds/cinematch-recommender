@@ -71,32 +71,177 @@ td small {
   display: flex;
   gap: 5px;
 }
-.delete-confirm {
-  position: relative;
+.visibility-filter {
+  display: flex;
+  align-items: center;
+  gap: 12px 20px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
 }
-.delete-confirm summary {
-  list-style: none;
-  cursor: pointer;
+.performance-filters,
+.performance-filters .checkbox-label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
 }
-.delete-confirm summary::-webkit-details-marker {
-  display: none;
+:is(.performance-panel, .observation-panel) table {
+  font-variant-numeric: tabular-nums;
 }
-.delete-confirm > div {
-  position: absolute;
-  right: 0;
-  top: 35px;
-  background: #353c2e;
-  border: 1px solid #73835a;
-  z-index: 4;
-  padding: 18px;
-  width: 230px;
+:is(.performance-panel, .observation-panel) :is(td, th):not(:first-child) {
+  text-align: right;
+}
+:is(.performance-panel, .observation-panel) td:first-child {
   white-space: normal;
-  border-radius: 6px;
-  box-shadow: 0 12px 24px #0007;
+  overflow-wrap: anywhere;
 }
-.delete-confirm p {
-  font-size: 11px;
-  margin-bottom: 12px;
+.observation-panel :is(th, td) {
+  padding-inline: 12px;
+}
+.observation-panel .section-heading,
+.observation-filters {
+  flex-wrap: wrap;
+}
+.observation-filters {
+  display: flex;
+  gap: 12px;
+  max-width: 100%;
+}
+.observation-filters :is(label, select) {
+  min-width: 0;
+  max-width: 100%;
+}
+.observation-panel strong {
+  color: var(--warm);
+  font-size: 12px;
+  font-weight: 500;
+}
+.observation-panel td strong {
+  display: block;
+  margin-bottom: 4px;
+}
+.experiment-heading th {
+  padding-block: 10px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  background: var(--panel);
+  font-size: 12px;
+}
+.experiment-heading strong {
+  margin-right: 16px;
+}
+.performance-panel td strong {
+  color: var(--warm);
+  margin-right: 6px;
+}
+.performance-panel .failed {
+  color: var(--accent);
+}
+.performance-recent {
+  margin-top: 20px;
+  padding: 16px 20px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.performance-recent.warning {
+  border-left: 3px solid var(--accent);
+}
+.performance-recent h3,
+.performance-recent li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  align-items: baseline;
+  font-size: 14px;
+}
+.performance-recent p {
+  margin-top: 6px;
+}
+.performance-recent ul {
+  list-style: none;
+  margin: 12px 0;
+  padding: 0;
+}
+.performance-recent li {
+  border-top: 1px solid var(--line);
+  padding: 10px 0;
+  font-size: 12px;
+}
+.performance-recent code {
+  color: var(--warm);
+  min-width: 0;
+}
+@media (max-width: 900px) {
+  .metrics-panel:is(.performance-panel, .observation-panel) table {
+    display: block;
+    min-width: 0;
+  }
+  :is(.performance-panel, .observation-panel) thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+  :is(.performance-panel, .observation-panel) tbody {
+    display: block;
+  }
+  :is(.performance-panel, .observation-panel) tbody tr {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    padding: 16px;
+    border-bottom: 1px solid var(--line);
+  }
+  :is(.performance-panel, .observation-panel) tbody td,
+  :is(.performance-panel, .observation-panel) tbody td:not(:first-child) {
+    padding: 0;
+    border: 0;
+    text-align: left;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  :is(.performance-panel, .observation-panel) tbody td:first-child {
+    grid-column: 1/-1;
+  }
+  :is(.performance-panel, .observation-panel) tbody td:nth-child(3) {
+    grid-column: span 2;
+  }
+  :is(.performance-panel, .observation-panel) [data-label]::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .observation-panel tbody .experiment-heading {
+    display: block;
+    padding: 0;
+  }
+  .observation-panel .experiment-heading :is(th, strong) {
+    display: block;
+    margin: 0;
+    border: 0;
+  }
+}
+@media (max-width: 600px) {
+  .admin-page .library-toolbar .genre-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    width: 100%;
+  }
+}
+.admin-page .table-actions {
+  gap: 12px;
+  align-items: center;
+}
+.admin-page dialog p {
+  margin: 14px 0;
+  line-height: 1.7;
 }
 .danger {
   background: #a64c35;

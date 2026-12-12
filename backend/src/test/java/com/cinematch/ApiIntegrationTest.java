@@ -3,6 +3,9 @@ package com.cinematch;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.cinematch.auth.AccountMapper;
+import com.cinematch.movie.Movie;
+import com.cinematch.movie.RecommendationObservation.Experiment;
+import com.cinematch.movie.RecommendationService.Pick;
 import java.net.*;
 import java.net.http.*;
 import java.util.*;
@@ -174,7 +177,32 @@ class ApiIntegrationTest {
   }
 
   @Test
+  void keywordPagingHasExactTotalsForTiesEmptyPagesAndCombinedFilters() throws Exception {
+    String byName = "/movies?q=iNtErStElLaR&yearFrom=2014&yearTo=2014&maxRuntime=180";
+    var only = read(send("GET", byName, null, false));
+    assertEquals(1, only.path("total").asLong());
+    assertEquals("星际穿越", only.path("items").get(0).path("title").asText());
+    var beyond = read(send("GET", byName + "&page=99", null, false));
+    assertTrue(beyond.path("items").isEmpty());
+    assertEquals(1, beyond.path("total").asLong());
+    assertEquals(99, beyond.path("page").asInt());
+    assertEquals(0, read(send("GET", byName + "&genre=" +
+        URLEncoder.encode("儿童", java.nio.charset.StandardCharsets.UTF_8), null, false))
+            .path("total").asLong());
+    for (var sort : List.of("rating", "popular", "recent")) {
+      // The original LIKE search accepts wildcards. Match the corresponding unfiltered order.
+      var plain = read(send("GET", "/movies?size=5&page=2&sort=" + sort, null, false));
+      assertEquals(5, plain.path("items").size());
+      assertEquals(plain, read(send("GET", "/movies?q=%25&size=5&page=2&sort=" + sort, null, false)));
+    }
+  }
+
+  @Test
   void adminCanCreateEditAndDeleteMovies() throws Exception {
+    status(401, send("GET", "/admin/movies/unlisted", null, false));
+    login(newAccount("USER"));
+    status(403, send("GET", "/admin/movies/unlisted", null, false));
+    status(403, send("PUT", "/admin/movies/1/visibility", Map.of("listed", false), true));
     login(newAccount("ADMIN"));
     status(200, send("GET", "/admin/stats", null, false));
     Map<String, Object> input = new LinkedHashMap<>();
@@ -192,6 +220,8 @@ class ApiIntegrationTest {
     input.put("backdropUrl", "/images/placeholder.svg");
     input.put("featured", false);
     catalogCache.candidates();
+    String lookup = "?q=Integration%20Movie";
+    assertEquals(0, read(send("GET", "/movies" + lookup, null, false)).path("total").asInt());
     status(201, send("POST", "/admin/movies", input, true));
     long id =
         read(send("GET", "/movies?q=Integration%20Movie", null, false))
@@ -203,10 +233,26 @@ class ApiIntegrationTest {
     input.put("title", "更新的电影");
     status(200, send("PUT", "/admin/movies/" + id, input, true));
     assertEquals("更新的电影", read(send("GET", "/movies/" + id, null, false)).path("title").asText());
+    assertEquals("更新的电影",
+        read(send("GET", "/movies" + lookup, null, false)).path("items").get(0).path("title").asText());
     assertTrue(
         catalogCache.candidates().stream()
             .anyMatch(m -> m.id() == id && m.title().equals("更新的电影")));
+    String visibility = "/admin/movies/" + id + "/visibility";
+    status(403, send("PUT", visibility, Map.of("listed", false), false));
+    status(400, send("PUT", visibility, Map.of(), true));
+    status(200, send("PUT", visibility, Map.of("listed", false), true));
+    assertFalse(catalogCache.candidates().stream().anyMatch(m -> m.id() == id));
+    assertEquals(0, read(send("GET", "/movies" + lookup, null, false)).path("total").asInt());
+    var hidden = read(send("GET", "/admin/movies/unlisted" + lookup, null, false));
+    assertEquals(1, hidden.path("total").asInt());
+    assertEquals(id, hidden.path("items").get(0).path("id").asLong());
+    status(200, send("GET", "/movies/" + id, null, false));
+    status(200, send("PUT", visibility, Map.of("listed", true), true));
+    assertEquals(1, read(send("GET", "/movies" + lookup, null, false)).path("total").asInt());
+    assertTrue(catalogCache.candidates().stream().anyMatch(m -> m.id() == id));
     status(200, send("DELETE", "/admin/movies/" + id, null, true));
+    assertEquals(0, read(send("GET", "/movies" + lookup, null, false)).path("total").asInt());
     assertFalse(catalogCache.candidates().stream().anyMatch(m -> m.id() == id));
     status(404, send("GET", "/movies/" + id, null, false));
   }
@@ -364,6 +410,32 @@ class ApiIntegrationTest {
     login(newAccount("USER"));
     status(200, send("GET", "/recommendations?exclude=" + excluded, null, false));
     assertEquals(0, read(send("GET", "/me/feedback", null, false)).size());
+  }
+
+  @Test
+  void recommendationPageCombinesExistingResponsesAndRecordsOneRun() throws Exception {
+    var guest = read(send("GET", "/recommendations/page?mode=explore", null, false));
+    assertEquals(read(send("GET", "/recommendations?mode=explore", null, false)), guest.path("picks"));
+    assertEquals(read(send("GET", "/recommendations/status", null, false)), guest.path("status"));
+    status(400, send("GET", "/recommendations/page?mode=invalid", null, false));
+
+    String username = newAccount("USER");
+    login(username);
+    status(200, send("PUT", "/me/reviews/1", Map.of("stars", 4, "body", "完整短评"), true));
+    var page = read(send("GET", "/recommendations/page?exclude=2", null, false));
+    assertEquals(read(send("GET", "/recommendations/status", null, false)), page.path("status"));
+    assertFalse(page.path("status").path("tasteGenres").isEmpty());
+    assertFalse(page.path("picks").isEmpty());
+    String run = page.path("picks").get(0).path("requestId").asText();
+    for (var pick : page.path("picks")) {
+      assertTrue(pick.path("movie").path("id").asLong() > 2);
+      assertEquals(run, pick.path("requestId").asText());
+    }
+    assertEquals(
+        List.of(run),
+        jdbc.queryForList(
+            "SELECT id FROM recommendation_runs WHERE user_id=?", String.class,
+            accounts.findByUsername(username).id()));
   }
 
   @Test
@@ -612,6 +684,184 @@ class ApiIntegrationTest {
   }
 
   @Test
+  void experimentMetricsUseServedMetadataAndSeparateArmsFromHistoricalRuns() throws Exception {
+    String version = newAccount("ADMIN");
+    login(version);
+    long user = accounts.findByUsername(version).id();
+    // Synthetic snapshots differ from the current catalog. Only the first two films are exposed.
+    var picks = List.of(snapshotPick(1, 20), snapshotPick(2, 100), snapshotPick(3, 50));
+    var control = new Experiment("first", "control", 100);
+    var treatment = new Experiment("first", "treatment", 100);
+    String legacy = observation.record(user, "balanced", 3, picks, version);
+    String first = observation.record(user, "balanced", 3, picks, version, control);
+    String second = observation.record(user, "balanced", 3, picks, version, control);
+    String third = observation.record(user, "balanced", 3, picks, version, treatment);
+    observation.record(user, "balanced", 3, picks, version, new Experiment("second", "control", 100));
+    observation.event(user, legacy, 1, "exposure");
+    observation.event(user, first, 1, "exposure");
+    observation.event(user, second, 1, "click");
+    observation.event(user, second, 2, "exposure");
+    observation.event(user, third, 2, "exposure");
+    assertEquals(0, jdbc.queryForObject(
+        "SELECT COUNT(long_tail) FROM recommendation_observations WHERE run_id=?", Integer.class, legacy));
+    assertEquals(List.of(1L, 3L), jdbc.queryForList(
+        "SELECT movie_id FROM recommendation_observations WHERE run_id=? AND long_tail ORDER BY position",
+        Long.class, first));
+
+    var response = send("GET", "/admin/recommendation-metrics?days=7", null, false);
+    status(200, response);
+    Map<String, JsonNode> groups = new HashMap<>();
+    for (var group : read(response).path("groups")) {
+      if (!version.equals(group.path("version").asText())) continue;
+      String key = group.get("experimentId").isNull()
+          ? "legacy" : group.get("experimentId").asText() + "/" + group.get("experimentArm").asText();
+      assertNull(groups.put(key, group));
+    }
+    assertEquals(Set.of("legacy", "first/control", "first/treatment", "second/control"), groups.keySet());
+    var old = groups.get("legacy");
+    assertTrue(old.get("experimentArm").isNull());
+    assertTrue(old.get("tailExposed").isNull());
+    assertTrue(old.get("tailShare").isNull());
+    assertEquals(1, old.get("distinctExposed").asInt());
+    var group = groups.get("first/control");
+    assertEquals(1, group.get("users").asInt());
+    assertEquals(2, group.get("requests").asInt());
+    assertEquals(6, group.get("served").asInt());
+    assertEquals(3, group.get("exposed").asInt());
+    assertEquals(2, group.get("distinctExposed").asInt());
+    assertEquals(2, group.get("tailExposed").asInt());
+    assertEquals(2.0 / 3, group.get("tailShare").asDouble(), 1e-9);
+    assertEquals(0.0, groups.get("first/treatment").get("tailShare").asDouble());
+    var unseen = groups.get("second/control");
+    assertEquals(0, unseen.get("distinctExposed").asInt());
+    assertEquals(0, unseen.get("tailExposed").asInt());
+    assertTrue(unseen.get("tailShare").isNull());
+
+    observation.setting(user, false);
+    assertNull(observation.record(user, "balanced", 3, picks, version, control));
+    observation.clear(user);
+    assertTrue(observation.metrics(7).stream().noneMatch(m -> version.equals(m.version())));
+  }
+
+  private Pick snapshotPick(long id, int votes) {
+    var movie = new Movie(id, "测试电影", "Test", 2000, "剧情", 90, 8, votes, "导演", "中国",
+        "", "/p", "/b", false, "demo", null, null, null);
+    return new Pick(movie, "", false);
+  }
+
+  @Test
+  void dismissalCreditsOnlyItsCardAndMetricsKeepIndependentDenominators() throws Exception {
+    var admin = newAccount("ADMIN");
+    login(admin);
+    var run = observationRun(accounts.findByUsername(admin).id(), admin, 1, 2, 3);
+    var before = metricGroup(admin);
+    assertTrue(before.path("dismissRate").isNull());
+    assertTrue(before.path("highRatingShare").isNull());
+    var path = "/me/feedback/1?requestId=" + run;
+    status(403, send("PUT", path, null, false));
+    status(400, send("POST", "/me/recommendation-events",
+        Map.of("requestId", run, "movieId", 1, "event", "dismiss"), true));
+    status(200, send("PUT", path, null, true));
+    var first = jdbc.queryForMap(
+        "SELECT exposed_at,dismissed_at,exposure_order FROM recommendation_observations"
+            + " WHERE run_id=? AND movie_id=1", run);
+    status(200, send("PUT", path, null, true));
+    status(200, send("DELETE", "/me/feedback/1", null, true));
+    assertEquals(first, jdbc.queryForMap(
+        "SELECT exposed_at,dismissed_at,exposure_order FROM recommendation_observations"
+            + " WHERE run_id=? AND movie_id=1", run));
+    var hidden = metricGroup(admin);
+    assertEquals(1, hidden.path("exposed").asInt());
+    assertEquals(1, hidden.path("dismissed").asInt());
+    assertEquals(1.0, hidden.path("dismissRate").asDouble());
+    assertEquals(0, hidden.path("clicked").asInt());
+    assertTrue(hidden.path("highRatingShare").isNull());
+    for (int id : List.of(2, 3)) {
+      status(200, send("POST", "/me/recommendation-events",
+          Map.of("requestId", run, "movieId", id, "event", "exposure"), true));
+      status(200, send("PUT", "/me/reviews/" + id,
+          Map.of("stars", id == 2 ? 2 : 5, "body", ""), true));
+    }
+    var group = metricGroup(admin);
+    assertEquals(3, group.path("exposed").asInt());
+    assertEquals(2, group.path("rated").asInt());
+    assertEquals(1, group.path("lowRated").asInt());
+    assertEquals(1, group.path("highlyRated").asInt());
+    assertEquals(.5, group.path("highRatingShare").asDouble());
+    assertEquals(1 / 3.0, group.path("dismissRate").asDouble(), 1e-9);
+  }
+
+  private String observationRun(long user, String version, long... movies) {
+    String run = UUID.randomUUID().toString();
+    jdbc.update("INSERT INTO recommendation_runs(id,user_id,algorithm_version,mode,segment)"
+        + " VALUES(?,?,?,'balanced','new')", run, user, version);
+    for (int i = 0; i < movies.length; i++)
+      jdbc.update("INSERT INTO recommendation_observations(run_id,movie_id,position) VALUES(?,?,?)",
+          run, movies[i], i + 1);
+    return run;
+  }
+
+  private JsonNode metricGroup(String version) throws Exception {
+    var response = send("GET", "/admin/recommendation-metrics", null, false);
+    status(200, response);
+    for (var group : read(response).path("groups"))
+      if (version.equals(group.path("version").asText())) return group;
+    throw new AssertionError("Missing metrics for " + version);
+  }
+
+  @Test
+  void missingStaleForeignOrPausedAttributionNeverPreventsHiding() throws Exception {
+    String owner = newAccount("USER");
+    login(owner);
+    long user = accounts.findByUsername(owner).id();
+    String active = observationRun(user, owner, 1, 2, 3, 4, 5);
+    String other = observationRun(accounts.findByUsername(newAccount("USER")).id(), owner, 1);
+    String stale = observationRun(user, owner, 2);
+    jdbc.update("UPDATE recommendation_runs SET created_at=? WHERE id=?",
+        java.sql.Timestamp.from(java.time.Instant.now().minus(java.time.Duration.ofDays(8))), stale);
+    for (String target : List.of("1?requestId=" + other, "2?requestId=" + stale,
+        "3?requestId=invalid", "4", "6?requestId=" + active))
+      status(200, send("PUT", "/me/feedback/" + target, null, true));
+    status(200, send("PUT", "/me/recommendation-settings", Map.of("enabled", false), true));
+    status(200, send("PUT", "/me/feedback/5?requestId=" + active, null, true));
+    assertEquals(6, read(send("GET", "/me/feedback", null, false)).size());
+    assertEquals(0, jdbc.queryForObject(
+        "SELECT COUNT(*) FROM recommendation_observations WHERE run_id IN (?,?,?)"
+            + " AND (dismissed_at IS NOT NULL OR exposed_at IS NOT NULL)",
+        Integer.class, active, other, stale));
+  }
+
+  @Test
+  void equalExposureTimesUseFirstViewOrderForEachMovieAndNotRequestIds() throws Exception {
+    var owner = newAccount("USER");
+    login(owner);
+    long user = accounts.findByUsername(owner).id();
+    var runs = new ArrayList<>(List.of(observationRun(user, owner, 1, 2, 3),
+        observationRun(user, owner, 1, 2, 3)));
+    runs.sort(Comparator.reverseOrder());
+    for (long movie = 1; movie <= 3; movie++) {
+      var order = movie == 2 ? runs.reversed() : runs;
+      for (var run : order) observation.event(user, run, movie, "exposure");
+      // A later click on the earlier card must not change its first-view order.
+      observation.event(user, order.getFirst(), movie, "click");
+    }
+    jdbc.update("UPDATE recommendation_observations SET exposed_at=CURRENT_TIMESTAMP"
+        + " WHERE run_id IN (?,?)", runs.getFirst(), runs.getLast());
+    status(200, send("PUT", "/me/library/1", Map.of("status", "WATCHLIST"), true));
+    status(200, send("PUT", "/me/library/batch",
+        Map.of("movieIds", List.of(2, 3), "action", "WATCHLIST"), true));
+    status(200, send("PUT", "/me/reviews/3", Map.of("stars", 4, "body", ""), true));
+    for (var run : runs) {
+      assertEquals(run.equals(runs.getFirst()) ? List.of(2L) : List.of(1L, 3L),
+          jdbc.queryForList("SELECT movie_id FROM recommendation_observations"
+              + " WHERE run_id=? AND saved_at IS NOT NULL ORDER BY movie_id", Long.class, run));
+    }
+    assertEquals(runs.getLast(), jdbc.queryForObject(
+        "SELECT run_id FROM recommendation_observations WHERE run_id IN (?,?)"
+            + " AND rated_at IS NOT NULL", String.class, runs.getFirst(), runs.getLast()));
+  }
+
+  @Test
   void retentionAlwaysKeepsTheJustReturnedRequest() throws Exception {
     login(newAccount("USER"));
     long user = read(send("GET", "/session", null, false)).path("user").path("id").asLong();
@@ -792,6 +1042,10 @@ class ApiIntegrationTest {
       assertFalse(picks.isEmpty());
       assertEquals("als-hybrid", picks.get(0).path("engine").asText());
       assertEquals(first, picks.get(0).path("modelVersion").asText());
+      var page = read(send("GET", "/recommendations/page", null, false));
+      assertEquals(ready, page.path("status"));
+      assertEquals(first, page.path("picks").get(0).path("modelVersion").asText());
+      assertFalse(page.path("status").has("scores"));
       status(200, send("DELETE", "/me/reviews/" + starters.get(0).path("id").asLong(), null, true));
       assertFalse(
           read(send("GET", "/recommendations/status", null, false)).path("ready").asBoolean());
@@ -865,6 +1119,14 @@ class ApiIntegrationTest {
                   "sha256",
                   hashes)));
       var data = new com.cinematch.recommender.TrainingData(root.toString(), jdbc);
+      var manifest = directory.resolve("manifest.json");
+      var legacy = java.nio.file.Files.readString(manifest);
+      java.nio.file.Files.writeString(manifest, "{\"catalogIdMode\":\"offline\"," + legacy.substring(1));
+      assertFalse(data.datasets().stream().filter(d -> d.name().equals("fixture"))
+          .findFirst().orElseThrow().available());
+      assertThrows(IllegalArgumentException.class,
+          () -> data.load("fixture", UUID.randomUUID().toString()));
+      java.nio.file.Files.writeString(manifest, legacy);
       var loaded = data.load("fixture", UUID.randomUUID().toString());
       long siteRows =
           jdbc.queryForObject(

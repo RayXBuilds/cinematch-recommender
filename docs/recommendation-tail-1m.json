@@ -1,0 +1,121 @@
+{
+  "hashes" : {
+    "catalog" : "d914c5d60bfb587feb66597925f66a28cd127b18bee182d9446fafdd51b93cdf",
+    "mappings" : "a3a0ea65bd3819d57f0b350270e59cf3f05aea9dbf770ce5ff7058dc1663e5f0",
+    "ratings" : "676671f16b61f6cc0a2756f0da5e5073f60654e2f87e30303973a8ba8db91313"
+  },
+  "cutoff" : 975768738,
+  "trainRows" : 653923,
+  "users" : 561,
+  "mappedMovies" : 90,
+  "trainedMappings" : 90,
+  "catalogSize" : 923,
+  "bonus" : 0.03,
+  "groups" : [ {
+    "control" : {
+      "ratings" : 3,
+      "ndcg" : 0.29522227496056475,
+      "recall" : 0.3760321668965836,
+      "precision" : 0.17335115864527628,
+      "headShare" : 0.28921568627450983,
+      "distinct" : 90
+    },
+    "treatment" : {
+      "ratings" : 3,
+      "ndcg" : 0.29077882660495163,
+      "recall" : 0.36468451502321597,
+      "precision" : 0.1697860962566845,
+      "headShare" : 0.2739156268568033,
+      "distinct" : 90
+    },
+    "mapped" : {
+      "lists" : 561,
+      "changed" : 144,
+      "eligibleMovies" : 55,
+      "countBefore" : 4437,
+      "countAfter" : 4581,
+      "distinctBefore" : 90,
+      "distinctAfter" : 90
+    },
+    "fullCatalog" : {
+      "lists" : 561,
+      "changed" : 192,
+      "eligibleMovies" : 609,
+      "countBefore" : 4287,
+      "countAfter" : 4479,
+      "distinctBefore" : 514,
+      "distinctAfter" : 515
+    }
+  }, {
+    "control" : {
+      "ratings" : 5,
+      "ndcg" : 0.3030053481935031,
+      "recall" : 0.38785102023329454,
+      "precision" : 0.17424242424242425,
+      "headShare" : 0.28995840760546643,
+      "distinct" : 89
+    },
+    "treatment" : {
+      "ratings" : 5,
+      "ndcg" : 0.30226007966163415,
+      "recall" : 0.38715618851927447,
+      "precision" : 0.17290552584670232,
+      "headShare" : 0.27644087938205586,
+      "distinct" : 89
+    },
+    "mapped" : {
+      "lists" : 561,
+      "changed" : 128,
+      "eligibleMovies" : 55,
+      "countBefore" : 4461,
+      "countAfter" : 4589,
+      "distinctBefore" : 89,
+      "distinctAfter" : 89
+    },
+    "fullCatalog" : {
+      "lists" : 561,
+      "changed" : 181,
+      "eligibleMovies" : 609,
+      "countBefore" : 4308,
+      "countAfter" : 4489,
+      "distinctBefore" : 487,
+      "distinctAfter" : 493
+    }
+  }, {
+    "control" : {
+      "ratings" : 10,
+      "ndcg" : 0.3376558582751065,
+      "recall" : 0.41703203164237956,
+      "precision" : 0.18790849673202614,
+      "headShare" : 0.3057040998217469,
+      "distinct" : 89
+    },
+    "treatment" : {
+      "ratings" : 10,
+      "ndcg" : 0.3353010270646905,
+      "recall" : 0.4113573299028093,
+      "precision" : 0.1858288770053476,
+      "headShare" : 0.29129530600118836,
+      "distinct" : 89
+    },
+    "mapped" : {
+      "lists" : 561,
+      "changed" : 122,
+      "eligibleMovies" : 55,
+      "countBefore" : 4445,
+      "countAfter" : 4567,
+      "distinctBefore" : 89,
+      "distinctAfter" : 89
+    },
+    "fullCatalog" : {
+      "lists" : 561,
+      "changed" : 181,
+      "eligibleMovies" : 609,
+      "countBefore" : 4201,
+      "countAfter" : 4382,
+      "distinctBefore" : 382,
+      "distinctAfter" : 384
+    }
+  } ],
+  "pairedNdcgDelta95" : [ -0.00381676141677074, -0.0012432231667349092 ]
+}

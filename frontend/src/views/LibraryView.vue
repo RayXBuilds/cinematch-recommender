@@ -5,6 +5,7 @@ import {
   ready,
   authOpen,
   library,
+  libraryError,
   libraryRevision,
   movieStatus,
   sessionError,
@@ -211,7 +212,7 @@ async function restore() {
         创建我的片单
       </button>
     </div>
-    <template v-else>
+    <template v-else-if="!libraryError">
       <div class="library-stats">
         <div>
           <span>等待开启的故事</span

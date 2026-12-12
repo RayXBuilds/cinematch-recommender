@@ -2,6 +2,7 @@ package com.cinematch.config;
 
 import com.cinematch.auth.AccountMapper;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
@@ -32,7 +33,14 @@ public class SecurityConfig {
   }
 
   @Bean
-  SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+  SecurityFilterChain securityFilterChain(
+      HttpSecurity http,
+      @Value("${app.auth.rate-limit.enabled:true}") boolean rateLimit,
+      @Value("${app.auth.rate-limit.login-per-minute:40}") int loginLimit,
+      @Value("${app.auth.rate-limit.register-per-minute:20}") int registerLimit)
+      throws Exception {
+    if (rateLimit)
+      http.addFilterAfter(new AuthRateLimitFilter(loginLimit, registerLimit), CsrfFilter.class);
     return http.csrf(
             csrf ->
                 csrf.csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse())
@@ -70,7 +78,7 @@ public class SecurityConfig {
         .build();
   }
 
-  private static void write(HttpServletResponse response, int status, String message)
+  static void write(HttpServletResponse response, int status, String message)
       throws java.io.IOException {
     response.setStatus(status);
     response.setContentType("application/json;charset=UTF-8");

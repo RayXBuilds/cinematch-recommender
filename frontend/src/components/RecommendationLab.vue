@@ -2,28 +2,17 @@
 import { ref, computed, watch, onUnmounted } from "vue";
 import { api } from "../api";
 import { user, library, ready, authOpen } from "../state";
-import type { Movie } from "../types";
+import type { Movie, RecommendationStatus } from "../types";
 import ReviewEditor from "./ReviewEditor.vue";
 import Icon from "./Icon.vue";
-type Status = {
-  tasteGenres: { name: string; count: number }[];
-  engine: string;
-  modelVersion: string | null;
-  mappedRatings: number;
-  mappedMovies: number;
-  minimumRatings: number;
-  ready: boolean;
-  message: string;
-  model: { rank?: number; trainingItems?: number };
-};
-const status = ref<Status | null>(null),
-  movies = ref<Movie[]>([]),
+const props = defineProps<{ status?: RecommendationStatus }>();
+const movies = ref<Movie[] | null>(null),
   expanded = ref(false),
   editing = ref<Movie | null>(null),
-  error = ref("");
+  starterError = ref("");
 const axis = computed(() => {
   const counts = new Map(
-    (status.value?.tasteGenres || []).map((g) => [g.name, g.count]),
+    (props.status?.tasteGenres || []).map((g) => [g.name, g.count]),
   );
   const top = [...counts]
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
@@ -47,37 +36,28 @@ function polygon(scale: number, data = false) {
     .join(" ");
 }
 const records = computed(() => library.reviews.length);
-let controller: AbortController | undefined;
-async function load() {
-  controller?.abort();
-  const request = new AbortController();
-  controller = request;
-  status.value = null;
-  movies.value = [];
+let starterRequest: AbortController | undefined;
+async function loadStarters() {
+  starterRequest?.abort();
+  movies.value = null;
   editing.value = null;
-  error.value = "";
-  if (!ready.value) return;
+  starterError.value = "";
+  if (!expanded.value || !ready.value || !user.value) return;
+  const request = new AbortController();
+  starterRequest = request;
   try {
-    const [s, m] = await Promise.all([
-      api<Status>("/recommendations/status", { signal: request.signal }),
-      user.value
-        ? api<Movie[]>("/me/recommendations/starters", {
-            signal: request.signal,
-          })
-        : Promise.resolve([]),
-    ]);
-    if (!request.signal.aborted) {
-      status.value = s;
-      movies.value = m;
-    }
+    const data = await api<Movie[]>("/me/recommendations/starters", {
+      signal: request.signal,
+    });
+    if (!request.signal.aborted) movies.value = data;
   } catch (e) {
-    if (!request.signal.aborted) error.value = (e as Error).message;
+    if (!request.signal.aborted) starterError.value = (e as Error).message;
   }
 }
-watch([ready, () => user.value?.id, () => library.reviews], load, {
-  immediate: true,
-});
-onUnmounted(() => controller?.abort());
+const owner = computed(() => user.value?.id);
+watch(owner, () => (expanded.value = false));
+watch([ready, owner, () => library.reviews, expanded], loadStarters);
+onUnmounted(() => starterRequest?.abort());
 </script>
 <template>
   <section class="taste-onboarding recommendation-lab" aria-label="推荐实验室">
@@ -103,7 +83,7 @@ onUnmounted(() => controller?.abort());
         </div>
         <div class="lab-action">
           <button
-            v-if="user && movies.length"
+            v-if="user"
             class="button primary"
             :aria-expanded="expanded"
             @click="expanded = !expanded"
@@ -115,14 +95,8 @@ onUnmounted(() => controller?.abort());
                   ? "继续校准我的口味"
                   : "建立我的观影指纹"
             }}<Icon name="ArrowUpRight" :size="17" /></button
-          ><button
-            v-else-if="!user"
-            class="button primary"
-            @click="authOpen = true"
-          >
+          ><button v-else class="button primary" @click="authOpen = true">
             开启我的专属推荐<Icon name="ArrowUpRight" :size="17" /></button
-          ><RouterLink v-else to="/profile" class="text-link"
-            >查看我的观影记录</RouterLink
           ><span
             v-if="status?.modelVersion && !status.ready"
             class="muted small"
@@ -235,22 +209,20 @@ onUnmounted(() => controller?.abort());
         ><strong>{{ status?.ready ? "已为你激活" : "探索正在发生" }}</strong
         ><small>{{
           status?.modelVersion
-            ? `模型覆盖本站 ${status.mappedMovies} 部电影`
+            ? `本次候选与个人记录中，模型覆盖 ${status.mappedMovies} 部电影`
             : "兼顾合拍与意外，避开已看电影"
         }}</small>
       </div>
     </div>
-    <p v-if="error" class="form-error" role="alert">
-      {{ error }} <button class="text-link" @click="load">重试</button>
-    </p>
     <details class="lab-explainer">
       <summary>
         这些图形与推荐依据来自哪里？<Icon name="ChevronDown" :size="13" />
       </summary>
       <p>
-        图形统计你的已评分电影类型，一部多类型电影会计入多项，并不代表预测准确率。{{
-          status?.message
-        }}。模型未覆盖的电影继续依据内容和相似用户推荐。下方每张推荐卡片展示本次主要推荐依据；探索模式会给符合条件的小众电影更多机会。
+        图形统计你的已评分电影类型，一部多类型电影会计入多项，并不代表预测准确率。<template
+          v-if="status?.message"
+          >{{ status.message }}。</template
+        >模型未覆盖的电影继续依据内容和相似用户推荐。下方每张推荐卡片展示本次主要推荐依据，探索模式会给符合条件的小众电影更多机会。
       </p>
     </details>
     <div v-if="expanded && user" class="lab-onboarding">
@@ -272,7 +244,18 @@ onUnmounted(() => controller?.abort());
           }}</span
         >
       </div>
-      <div class="taste-movies">
+      <p v-if="starterError" class="form-error" role="alert">
+        {{ starterError }}
+        <button class="text-link" @click="loadStarters">重试选片</button>
+      </p>
+      <p v-else-if="!movies" class="muted" role="status">正在选片…</p>
+      <p v-else-if="!movies.length" class="muted" role="status">
+        暂无可供评分的引导电影。
+        <RouterLink to="/profile" class="text-link"
+          >查看我的观影记录</RouterLink
+        >
+      </p>
+      <div v-else class="taste-movies">
         <button
           v-for="movie in movies"
           :key="movie.id"

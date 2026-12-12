@@ -20,6 +20,7 @@ spring:
       mode: never
   flyway:
     enabled: true
+    locations: classpath:db/migration,classpath:db/{vendor}
   jackson:
     deserialization:
       fail-on-unknown-properties: true
@@ -28,6 +29,12 @@ mybatis:
     map-underscore-to-camel-case: true
     arg-name-based-constructor-auto-mapping: true
 app:
+  recommender:
+    confidence-experiment: ${CONFIDENCE_EXPERIMENT:}
+    confidence-ranking: ${CONFIDENCE_RANKING:false}
+    tail-experiment: ${TAIL_EXPERIMENT:}
+  session:
+    jdbc-enabled: ${SESSION_JDBC_ENABLED:false}
   admin:
     username: ${ADMIN_USERNAME:}
     password: ${ADMIN_PASSWORD:}
