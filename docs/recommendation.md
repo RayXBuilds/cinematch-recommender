@@ -174,7 +174,9 @@ novelty(i) = 0.08 × (1 − ln(1+c(i)) / ln(1+maxCandidateCount))
 
 对有模型预测且预测 >=3.5 星的电影，优先说明模型评分信号；其余推荐理由按顺序选择：协同分大于 0.15 时说明相似用户信号；否则在正向内容匹配时说明偏好类型或导演；无可用正向理由时使用口碑起点 / 尝试其他故事的文案。解释是对已用信号的简要说明，不是完整因果解释。
 
-评分、片单、偏好和隐藏反馈影响之后的请求。前端换一组把当前已展示 ID 传给 `exclude`，最多累计 120 部；缓存批次保存在页面内存，刷新、切换筛选或观影状态变化后重置。接口不持久化这类临时排除。
+换一组时，前端把已展示的电影 ID 传给 `exclude`。当前页在内存中最多保留 120 部，服务端不持久化这些临时排除项。刷新页面、切换账号、模式或筛选条件会重新开始。
+
+在推荐页评分、加入想看、隐藏或撤销隐藏后，页面只保留当前组之前的结果，移除已经评分或加入片单的电影，再用剩余电影的 ID 排除重复并重算当前组。回看保留的卡片时仍使用原来的 `requestId`，片单变化后的首次成功响应会同步观影指纹。当前组为空时回到前一个非空组，重试时沿用原排除范围。
 
 详情页“相似电影”是另一条简单路径：按与当前影片的类型交集数量排序，再按参考分排序，最多返回 6 部。它不使用上述个人画像和协同分支，不能套用个性化推荐的评估结果。
 
@@ -185,7 +187,7 @@ novelty(i) = 0.08 × (1 − ln(1+c(i)) / ln(1+maxCandidateCount))
 | 职责 | 实现 |
 |---|---|
 | 参数验证、身份解析和响应 | [RecommendationController.java](../backend/src/main/java/com/cinematch/movie/RecommendationController.java) |
-| 账号信号组装、模型调用和观察记录 | [RecommendationApplicationService.java](../backend/src/main/java/com/cinematch/movie/RecommendationApplicationService.java) |
+| 个人数据快照、模型调用和观察记录 | [RecommendationReader.java](../backend/src/main/java/com/cinematch/movie/RecommendationReader.java)、[RecommendationApplicationService.java](../backend/src/main/java/com/cinematch/movie/RecommendationApplicationService.java) |
 | 特征、画像、协同、冷启动和重排 | [RecommendationService.java](../backend/src/main/java/com/cinematch/movie/RecommendationService.java) |
 | 电影候选、详情和相似电影 | [MovieMapper.java](../backend/src/main/java/com/cinematch/movie/MovieMapper.java)、[MovieController.java](../backend/src/main/java/com/cinematch/movie/MovieController.java)、[RelatedMovies.java](../backend/src/main/java/com/cinematch/movie/RelatedMovies.java) |
 | 片单和评分摘要 | [LibraryMapper.java](../backend/src/main/java/com/cinematch/library/LibraryMapper.java) |
@@ -198,9 +200,33 @@ novelty(i) = 0.08 × (1 − ln(1+c(i)) / ln(1+maxCandidateCount))
 | 排序规则回归 | [RecommendationTest.java](../backend/src/test/java/com/cinematch/RecommendationTest.java) |
 | 数据切分、对照与指标输出 | [RecommendationEvaluationTest.java](../backend/src/test/java/com/cinematch/RecommendationEvaluationTest.java) |
 
-公共候选缓存保留一个默认池和最多两个筛选池，有效期 5 分钟。片库变动提交后本机立即清空，其他实例通过共享版本同步。分词、内容向量和热度统计按电影完整内容及顺序复用，最多保留三份不可变快照，每份有效期 5 分钟。同一池的并发请求共用首次构建。个人历史包含候选范围外或资料已变化的电影时，当前请求复用分词并重新计算并集权重。个人偏好、邻居评分与推荐结果不跨用户缓存。性能和兼容性对照见 [验证记录](verification.md#2026-12-13-推荐召回与跨实例协调)。
+公共候选缓存保留一个默认池和最多两个筛选池，有效期 5 分钟。片库变动提交后本机立即清空，其他实例通过共享版本同步。分词、内容向量和热度统计按电影完整内容及顺序复用，最多保留三份不可变快照，每份有效期 5 分钟。同一池的并发请求共用首次构建。个人历史包含池外电影或内容特征已变化的电影时，当前请求复用未变化的分词并重新计算并集权重。个人偏好、邻居评分与个性化推荐结果不跨用户缓存。性能和兼容性对照见 [验证记录](verification.md#2026-12-13-推荐召回与跨实例协调)。
 
-每选出一部电影，重排器只需更新其余候选与已选电影的最大相似度。即使某部电影因导演限制暂时无法入选，这一步也会更新它，保证后续放宽限制时分数仍然准确。
+精选和探索的公共首组各自按候选内容和顺序复用排序。缓存最多两个条目，5 分钟过期，相同键的并发请求只计算一次。仅在没有历史、偏好、隐藏、筛选、临时排除、模型预测、邻居分数或实验调整时使用。片库内容变化会生成不同的键，即使编号未变也会重新计算。缓存只包含电影、公共推荐理由和探索标记。每次请求独立生成状态和观察编号，游客和暂停观察的账号仍不产生观察记录。
+
+[公共电影向量](../backend/src/main/java/com/cinematch/movie/CandidateVectors.java)将类型、导演、国家和年代映射为整数列。每行保存一部候选电影的非零特征，另存原始归一化顺序。两种遍历顺序可能不同，分别保留可以让归一化和内积的补偿求和与原实现逐项一致。每个请求只将正负偏好各映射一次。
+
+历史包含候选池外的电影时，仍按去重后的并集计算类型权重。请求复用候选索引，在自己的数组中更新权重并归一化，按需为历史电影生成画像所需的映射。若历史与候选出现同编号不同资料，且该片仍可参与排序，则使用本次请求的资料重建索引。详见[大库验证记录](verification.md#2026-12-13-两万部电影与千条个人历史)。
+
+多样性重排按候选行号计算相似度，直接匹配已选电影的稀疏特征。重排器按电影记录已比较的数量和最大相似度，只在该片仍有机会入选时补算缺少的比较。因导演限制暂时跳过的电影在限制放宽后仍会补算。
+
+登录账号每次请求都会按登录名检查评分、片单和隐藏记录，同时读取类型偏好及观察开关。三类记录都为空时跳过后续个人查询，有偏好的账号仍按偏好排序。已有任一记录时，重新在一致快照内读取全部需要的个人状态，避免混用前一次检查时的偏好。
+
+[个人信号查询](../backend/src/main/java/com/cinematch/movie/RecommendationHistory.java) 用一次 `UNION ALL` 读取偏好与观察开关、片单、评分摘要和隐藏编号。四个分支都只读取当前账号。片单和评分各自用 `ROW_NUMBER()` 按更新时间、电影编号倒序生成从 1 开始的序号。服务端按序号填充两个列表，即使数据库交错返回或打乱分支内行序也能恢复原顺序。偏好和隐藏集合不参与排序。方案对比见[验证记录](verification.md#2026-12-13-个人信号分支排序)。
+
+每类信号独立保留，同一部电影可以同时有评分、片单状态和隐藏记录。评分和片单分别维持更新时间、电影编号倒序。推荐不取短评正文。邻居筛选与画像使用同一份评分摘要。完整片单的历史电影与邻居评分使用显式 MyBatis 构造参数映射，避免逐行匹配字段名。
+
+推荐列表和推荐状态从当前账号的片单、评分两张表取电影编号，用 `UNION` 去重后再按主键读取电影资料，按编号升序返回。移出片单但保留评分的电影和已下架的历史电影仍会参与画像计算。[历史电影查询](../backend/src/main/java/com/cinematch/movie/RecommendationHistory.java) 通过 JDBC 直接读取 7 个字段，完整片单和响应中的候选电影继续使用全部字段。详见[历史电影字段验证](verification.md#2026-12-13-精简历史电影查询)。
+
+| 使用位置 | 所需字段 |
+|---|---|
+| 内容向量 | 电影编号、年份、类型、导演、国家 |
+| 口味分布 | 电影编号、类型 |
+| ALS 身份校验 | 电影编号、年份、来源链接、片名 |
+
+同一编号的历史电影与公共候选只比较年份、类型、导演和国家来决定能否复用内容向量。模型独立校验本次读取的历史资料，映射有来源链接时核对链接，否则核对片名。即使内容向量能复用，过期身份也无法通过校验。
+
+没有片单和评分时，推荐列表跳过历史电影查询。选片引导只需查已评分和已隐藏的编号，想看片单中的未评分电影仍可入选。
 
 ALS 活动模型按版本缓存。推荐列表和口味分布共用本次请求的评分摘要与模型快照。用户向量仅在实际推荐且满足条件时求解一次。展开观影指纹引导后才请求引导电影。单批返回的电影按原顺序一次写入观察表，曝光仍需单独上报。实测条件与结果见 [验证记录](verification.md#2026-12-13-推荐性能与接口监控)。
 

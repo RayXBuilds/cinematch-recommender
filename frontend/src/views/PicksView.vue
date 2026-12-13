@@ -6,6 +6,7 @@ import {
   user,
   ready,
   library,
+  libraryError,
   libraryLoading,
   libraryRevision,
   authOpen,
@@ -38,6 +39,14 @@ const maxRuntime = computed(() =>
     ? Number(route.query.maxRuntime)
     : 0,
 );
+const genreFilter = computed(() => selectedGenres.value.join(","));
+const filters = computed(() => ({
+  mode: mode.value,
+  genres: genreFilter.value,
+  maxRuntime: String(maxRuntime.value),
+}));
+const maxSeen = 120;
+const feedbackRevision = ref(0);
 const batches = ref<RecommendationPage[]>([]),
   batch = ref(0),
   error = ref(""),
@@ -45,7 +54,7 @@ const batches = ref<RecommendationPage[]>([]),
   exhausted = ref(false),
   expanded = ref(false),
   pendingFeedback = ref<number>(),
-  undo = ref<Pick>();
+  undo = ref<{ pick: Pick; batch: number }>();
 const current = computed(() => batches.value[batch.value]);
 const picks = computed(() => current.value?.picks ?? []);
 const seen = computed(() => [
@@ -53,38 +62,49 @@ const seen = computed(() => [
     batches.value.flatMap((group) => group.picks.map((p) => p.movie.id)),
   ),
 ]);
-const preferenceCount = computed(
+const preferenceIds = computed(
   () =>
     new Set([
       ...library.entries.map((e) => e.movieId),
       ...library.reviews.map((r) => r.movieId),
-    ]).size,
+    ]),
 );
+const preferenceCount = computed(() => preferenceIds.value.size);
 const canNext = computed(
   () =>
     !loading.value &&
     (batch.value < batches.value.length - 1 ||
-      (!exhausted.value && seen.value.length < 120)),
+      (!exhausted.value && seen.value.length < maxSeen)),
 );
 let controller: AbortController | undefined;
-async function load(reset = false) {
+let statusRevision = libraryRevision.value;
+function refresh(index: number) {
+  // Keep the cards and request IDs from earlier groups. A starter rating
+  // may have made a movie from one of those groups ineligible.
+  batches.value = batches.value
+    .slice(0, index)
+    .map((group) => ({
+      ...group,
+      picks: group.picks.filter((p) => !preferenceIds.value.has(p.movie.id)),
+    }))
+    .filter((group) => group.picks.length);
+  // Reserve the current position so retries and immediate undo keep the same prefix.
+  batch.value = batches.value.length;
+  exhausted.value = false;
+  void load();
+}
+async function load() {
   controller?.abort();
-  if (reset) {
-    batches.value = [];
-    batch.value = 0;
-    exhausted.value = false;
-  }
   loading.value = true;
   error.value = "";
   // Login updates identity first, then the library. Clear old data immediately and fetch once.
   if (!ready.value || libraryLoading.value) return;
   const request = new AbortController();
+  const revision = libraryRevision.value;
   controller = request;
   try {
     const params = new URLSearchParams({
-      mode: mode.value,
-      genres: selectedGenres.value.join(","),
-      maxRuntime: String(maxRuntime.value),
+      ...filters.value,
       exclude: seen.value.join(","),
     });
     const result = await api<RecommendationPage>(
@@ -94,12 +114,21 @@ async function load(reset = false) {
       },
     );
     if (request.signal.aborted) return;
-    // An empty first page still carries the fingerprint. An empty next page
-    // leaves the displayed cards and their matching model snapshot intact.
-    if (result.picks.length || !batches.value.length) {
-      batches.value.push(result);
-      batch.value = batches.value.length - 1;
+    // A library change updates the fingerprint even if the new group is empty.
+    // Ordinary pagination keeps each group's original model snapshot.
+    if (revision !== statusRevision) {
+      for (const group of batches.value) group.status = result.status;
+      statusRevision = revision;
     }
+    // Keep an empty first page for its fingerprint. If a later group emptied
+    // after feedback, fall back to the last available group.
+    if (result.picks.length || !batches.value.length) {
+      batches.value.push({
+        ...result,
+        picks: result.picks.slice(0, maxSeen - seen.value.length),
+      });
+    }
+    batch.value = batches.value.length - 1;
     exhausted.value = !result.picks.length;
   } catch (e) {
     if (!request.signal.aborted) error.value = (e as Error).message;
@@ -138,6 +167,16 @@ async function changeFeedback(pick: Pick, method: "PUT" | "DELETE") {
   const request = new AbortController();
   feedback = request;
   pendingFeedback.value = pick.movie.id;
+  // Capture the target before awaiting the write. The pending read after a hide
+  // can still resolve to an empty group and move the cursor back during undo.
+  let index = batch.value;
+  if (
+    method === "DELETE" &&
+    exhausted.value &&
+    undo.value?.batch === index + 1 &&
+    batches.value.length === index + 1
+  )
+    index++;
   // Only the original card can identify which recommendation prompted a dismissal.
   const query =
     method === "PUT" && pick.requestId
@@ -149,10 +188,14 @@ async function changeFeedback(pick: Pick, method: "PUT" | "DELETE") {
       signal: request.signal,
     });
     if (request.signal.aborted || owner !== user.value?.id) return;
-    undo.value = method === "PUT" ? pick : undefined;
-    if (method === "DELETE") notify("已撤销隐藏");
-    // A new page read can be cancelled by an immediate undo.
-    void load(true);
+    if (method === "PUT") {
+      undo.value = { pick, batch: index };
+    } else {
+      undo.value = undefined;
+      notify("已撤销隐藏");
+    }
+    feedbackRevision.value++;
+    refresh(index);
   } catch (e) {
     if (!request.signal.aborted && (e as Error).name !== "AbortError")
       notify((e as Error).message);
@@ -166,24 +209,15 @@ async function changeFeedback(pick: Pick, method: "PUT" | "DELETE") {
 watch(
   [
     () => user.value?.id,
-    mode,
-    () => selectedGenres.value.join(","),
-    maxRuntime,
-  ],
-  clearFeedback,
-);
-watch(
-  [
+    filters,
     ready,
-    () => user.value?.id,
-    mode,
-    () => selectedGenres.value.join(","),
-    maxRuntime,
     libraryLoading,
     () => user.value && libraryRevision.value,
   ],
-  () => {
-    if (ready.value) void load(true);
+  ([owner, params], [previousOwner, previousParams]) => {
+    const reset = owner !== previousOwner || params !== previousParams;
+    if (reset) clearFeedback();
+    refresh(reset || libraryError.value ? 0 : batch.value);
   },
   { immediate: true },
 );
@@ -194,7 +228,10 @@ onUnmounted(() => {
 </script>
 <template>
   <div class="page-container inner-page picks-page">
-    <RecommendationLab :status="current?.status" />
+    <RecommendationLab
+      :status="current?.status"
+      :feedback-revision="feedbackRevision"
+    />
     <section class="recommendation-controls" aria-label="本次推荐设置">
       <div class="recommendation-control-top">
         <div>
@@ -322,7 +359,7 @@ onUnmounted(() => {
     </div>
     <div v-if="error" class="recommendation-error" role="alert">
       <p>{{ error }}</p>
-      <button class="text-link" @click="load(!picks.length)">重试</button>
+      <button class="text-link" @click="load()">重试</button>
     </div>
     <div
       v-if="(!ready || loading) && !picks.length"
@@ -354,7 +391,7 @@ onUnmounted(() => {
           :movie="pick.movie"
           :reason="pick.reason"
           :index="i"
-          :request-id="pick.requestId"
+          :pick="pick"
         />
         <div class="pick-footnote">
           <span
@@ -384,8 +421,8 @@ onUnmounted(() => {
             ? "正在寻找下一组电影…"
             : exhausted
               ? "符合条件的推荐已经看完，可以放宽筛选或重新开始。"
-              : seen.length >= 120
-                ? "已发现 120 部电影，调整条件或重新开始看看。"
+              : seen.length >= maxSeen
+                ? `已发现 ${maxSeen} 部电影，调整条件或重新开始看看。`
                 : "下一组会避开本次已经展示过的电影。"
         }}
       </p>
@@ -407,23 +444,23 @@ onUnmounted(() => {
           {{ loading ? "挑选中…" : "换一组"
           }}<Icon name="ArrowRight" :size="16" /></button
         ><button
-          v-if="exhausted || seen.length >= 120"
+          v-if="exhausted || seen.length >= maxSeen"
           class="text-link"
           :disabled="loading || pendingFeedback !== undefined"
-          @click="load(true)"
+          @click="refresh(0)"
         >
           重新开始
         </button>
       </div>
     </div>
     <div v-if="undo" class="undo-note recommendation-undo" role="status">
-      <span>已隐藏《{{ undo.movie.title }}》</span>
+      <span>已隐藏《{{ undo.pick.movie.title }}》</span>
       <button
         class="text-link"
         :disabled="pendingFeedback !== undefined"
-        @click="changeFeedback(undo, 'DELETE')"
+        @click="changeFeedback(undo.pick, 'DELETE')"
       >
-        {{ pendingFeedback === undo.movie.id ? "恢复中…" : "撤销隐藏" }}
+        {{ pendingFeedback === undo.pick.movie.id ? "恢复中…" : "撤销隐藏" }}
       </button>
       <button
         class="icon-button"

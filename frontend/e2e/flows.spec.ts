@@ -85,6 +85,10 @@ test("游客组合筛选、专题与外部海报代理", async ({ page }) => {
   );
 });
 test("注册、评分、分页片单撤销与个人中心", async ({ page }) => {
+  let stateReads = 0;
+  page.on("request", (r) => {
+    if (r.url().endsWith("/api/me/library/state")) stateReads++;
+  });
   const username = `signup_${randomUUID().replaceAll("-", "").slice(0, 14)}`;
   await page.goto("/");
   await page
@@ -116,6 +120,9 @@ test("注册、评分、分页片单撤销与个人中心", async ({ page }) => 
   await expect(page.locator(".shelf-row")).toHaveCount(0);
   await page.getByRole("button", { name: "撤销上一次操作" }).click();
   await expect(page.locator(".shelf-row")).toHaveCount(1);
+  // One read for login and each of the two document navigations, none for the
+  // review, removal or undo writes. Ordered pages are loaded independently.
+  expect(stateReads).toBe(3);
   await page.getByRole("button", { name: "编辑《星际穿越》评分" }).click();
   await expect(page.locator("dialog[open]").getByLabel("我的短评")).toHaveValue(
     "这一段旅程值得重看。",
@@ -130,6 +137,79 @@ test("注册、评分、分页片单撤销与个人中心", async ({ page }) => 
   ).toBeVisible();
   await noOverflow(page);
 });
+test("详情页选择片单可重试，新片单和首部电影仅提交一次", async ({ page }) => {
+  await register(page.request);
+  await page.goto("/movie/1");
+  const writes: string[] = [];
+  const root = "/api/me/collections";
+  await page.route(
+    "**/api/me/collections/choices",
+    (route) =>
+      route.fulfill({ status: 503, json: { message: "暂时无法读取片单" } }),
+    { times: 1 },
+  );
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith(root) && request.method() === "POST") writes.push(path);
+  });
+  const open = page.getByRole("button", { name: "收进自定义片单" });
+  await open.click();
+  const dialog = page.getByRole("dialog", { name: "收进自定义片单" });
+  const submit = dialog.getByRole("button", { name: "加入片单" });
+  await expect(dialog.getByRole("alert")).toContainText("暂时无法读取片单");
+  await expect(submit).toBeDisabled();
+  await dialog.getByRole("button", { name: "重试" }).click();
+  await dialog.getByLabel("新片单名称").fill("重看周末");
+  await submit.click();
+  await expect(dialog).not.toBeVisible();
+  expect(writes).toEqual([root + "/with-movies"]);
+  const [shelf] = await (await page.request.get(root)).json();
+  expect(shelf.movieCount).toBe(1);
+  await open.click();
+  await expect(dialog.getByLabel("选择片单")).toHaveValue(shelf.id);
+  await submit.click();
+  await expect(dialog).not.toBeVisible();
+  expect(writes).toEqual([
+    root + "/with-movies",
+    root + "/" + shelf.id + "/movies",
+  ]);
+  const detail = await (await page.request.get(root + "/" + shelf.id)).json();
+  expect(detail.total).toBe(1);
+  expect(detail.items[0].movie.id).toBe(1);
+});
+
+test("备注冲突保留草稿，可采用最新内容或明确覆盖", async ({ page }) => {
+  await register(page.request);
+  const shelf = await (
+    await mutation(page.request, "/me/collections/with-movies", "POST", {
+      name: "共同编辑",
+      movieIds: [1],
+    })
+  ).json();
+  const path = "/me/collections/" + shelf.id + "/movies/1";
+  await page.goto("/collections/" + shelf.id);
+  const row = page.locator(".collection-movie-row");
+  const note = row.locator("textarea");
+  const save = row.getByRole("button", { name: "保存备注" });
+  for (const other of ["另一页的修改", "第二次修改"]) {
+    await note.fill("我的草稿");
+    await mutation(page.request, path, "PUT", { note: other });
+    await save.click();
+    await expect(row.getByRole("alert")).toContainText(other);
+    await expect(note).toHaveValue("我的草稿");
+    if (other === "另一页的修改") {
+      await row.getByRole("button", { name: "使用最新备注" }).click();
+      await expect(note).toHaveValue(other);
+      await expect(save).toBeDisabled();
+    }
+  }
+  await row.getByRole("button", { name: "用我的草稿覆盖" }).click();
+  await expect(save).toBeDisabled();
+  await page.reload();
+  await expect(note).toHaveValue("我的草稿");
+  await noOverflow(page);
+});
+
 test("自定义片单创建、备注、排序、封面、导出与深层刷新", async ({ page }) => {
   const request = page.request;
   await register(request);
@@ -150,21 +230,55 @@ test("自定义片单创建、备注、排序、封面、导出与深层刷新",
   await search.getByRole("button", { name: "加入 2 部电影" }).click();
   await expect(page.locator(".collection-movie-row")).toHaveCount(2);
   const first = page.locator(".collection-movie-row").first();
+  const second = page.locator(".collection-movie-row").nth(1);
+  const path = "/me" + new URL(page.url()).pathname;
+  let detailReads = 0;
+  page.on("request", (r) => {
+    if (r.method() === "GET" && new URL(r.url()).pathname === "/api" + path)
+      detailReads++;
+  });
   const title = await first.locator("h2").innerText();
+  await second.locator("textarea").fill("另一部尚未保存的备注");
   await first.locator("textarea").fill("配上爆米花，重看最爱的场景。");
   await first.getByRole("button", { name: "保存备注" }).click();
+  await expect(first.locator("textarea")).toBeEnabled();
+  await expect(second.locator("textarea")).toHaveValue("另一部尚未保存的备注");
+  // Another tab edits the name while this page still shows the old metadata.
+  await mutation(request, path, "PUT", {
+    name: "新的片单名称",
+    description: "修改后",
+  });
   await first.getByRole("button", { name: "设为封面" }).click();
   await expect(first.getByRole("button", { name: "当前封面" })).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "新的片单名称" }),
+  ).toBeVisible();
+  // Changing the text must likewise preserve a newer cover from another tab.
+  await page.getByRole("button", { name: "编辑片单" }).click();
+  await editor.getByLabel("片单名称").fill("周末电影重看");
+  const movieId = Number(
+    (await second.locator("a").first().getAttribute("href"))?.split("/").pop(),
+  );
+  await mutation(request, path + "/cover", "PUT", { movieId });
+  await editor.getByRole("button", { name: "保存片单" }).click();
+  await expect(
+    page.getByRole("heading", { name: "周末电影重看" }),
+  ).toBeVisible();
+  await expect(second.getByRole("button", { name: "当前封面" })).toBeDisabled();
+  expect(detailReads).toBe(0);
   await first.getByRole("button", { name: `下移《${title}》` }).click();
   await expect(
     page.locator(".collection-movie-row").nth(1).locator("h2"),
   ).toHaveText(title);
+  await expect(first.locator("textarea")).toHaveValue("另一部尚未保存的备注");
+  expect(detailReads).toBe(1);
   const download = page.waitForEvent("download");
   await page.getByRole("button", { name: "导出 JSON" }).click();
   expect((await download).suggestedFilename()).toMatch(
     /^cinematch-collection-.*\.json$/,
   );
   await page.reload();
+  await expect(first.locator("textarea")).toHaveValue("");
   await expect(
     page.locator(".collection-movie-row").nth(1).locator("textarea"),
   ).toHaveValue("配上爆米花，重看最爱的场景。");
@@ -177,16 +291,29 @@ test("自定义片单创建、备注、排序、封面、导出与深层刷新",
 test("推荐曝光、筛选、下一组以及停止记录", async ({ page }) => {
   const request = page.request;
   await register(request);
-  const event = page.waitForResponse(
-    async (response) =>
-      response.url().endsWith("/api/me/recommendation-events") &&
-      response.request().method() === "POST" &&
-      response.ok(),
-  );
+  const response = page.waitForResponse("**/api/recommendations/page**");
+  const event = page.waitForResponse("**/api/me/recommendation-exposures");
   await page.goto("/picks");
   await expect(page.locator(".movie-card")).toHaveCount(12);
-  await page.locator(".movie-card").first().scrollIntoViewIfNeeded();
-  await event;
+  const { picks: initialPicks } = await (await response).json();
+  await page
+    .locator(".movie-card")
+    .first()
+    .evaluate((element) =>
+      element.scrollIntoView({ block: "end", behavior: "instant" }),
+    );
+  const exposed = await event;
+  expect(exposed.ok()).toBeTruthy();
+  const batch = exposed.request().postDataJSON();
+  expect(batch.requestId).toBe(initialPicks[0].requestId);
+  expect(batch.movieIds).toEqual(
+    expect.arrayContaining([
+      initialPicks[0].movie.id,
+      initialPicks[1].movie.id,
+    ]),
+  );
+  expect(new Set(batch.movieIds).size).toBe(batch.movieIds.length);
+  expect(batch.movieIds).not.toContain(initialPicks.at(-1).movie.id);
   const firstIds = await page
     .locator(".movie-card .poster-link")
     .evaluateAll((nodes) => nodes.map((n) => n.getAttribute("href")));
@@ -508,4 +635,65 @@ test("训练版本启用、观影指纹与即时协同推荐", async ({ page }, 
   await login(request, "e2e_admin", "E2e-only-password-842!");
   await mutation(request, "/admin/recommender/disable", "POST");
   await mutation(request, `/admin/recommender/models/${model.id}`, "DELETE");
+});
+
+test("片单资料按字段合并，同一字段冲突时保留草稿并再次核对", async ({
+  page,
+}) => {
+  await register(page.request);
+  const shelf = await (
+    await mutation(page.request, "/me/collections", "POST", {
+      name: "原名称",
+      description: "原介绍",
+    })
+  ).json();
+  const path = "/me/collections/" + shelf.id + "/details";
+  await page.goto("/collections/" + shelf.id);
+  const edit = page.getByRole("button", { name: "编辑片单" });
+  const dialog = page.getByRole("dialog", { name: "编辑片单" });
+  const title = dialog.getByLabel("片单名称");
+  const intro = dialog.getByLabel("片单介绍");
+  const save = dialog.getByRole("button", { name: "保存片单" });
+  await edit.click();
+  await intro.fill("我的介绍");
+  await mutation(page.request, path, "PUT", {
+    name: "另一页的名称",
+    description: "原介绍",
+  });
+  await save.click();
+  await expect(dialog).not.toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "另一页的名称" }),
+  ).toBeVisible();
+  await expect(page.getByText("我的介绍")).toBeVisible();
+
+  await edit.click();
+  await title.fill("我的名称");
+  await intro.fill("第二版介绍");
+  await mutation(page.request, path, "PUT", {
+    name: "远端名称",
+    description: "远端介绍",
+  });
+  await save.click();
+  await expect(dialog.getByRole("alert")).toContainText("其他页面修改");
+  await expect(title).toHaveValue("我的名称");
+  await expect(intro).toHaveValue("第二版介绍");
+  await expect(save).toBeDisabled();
+  await dialog.getByRole("button", { name: "使用最新介绍" }).click();
+  await expect(intro).toHaveValue("远端介绍");
+  await expect(save).toBeDisabled();
+  await dialog.getByRole("button", { name: "保留我的名称" }).click();
+  await mutation(page.request, path, "PUT", {
+    name: "第三次修改",
+    description: "远端介绍",
+  });
+  await save.click();
+  await expect(dialog).toContainText("第三次修改");
+  await dialog.getByRole("button", { name: "保留我的名称" }).click();
+  await save.click();
+  await expect(dialog).not.toBeVisible();
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "我的名称" })).toBeVisible();
+  await expect(page.getByText("远端介绍")).toBeVisible();
+  await noOverflow(page);
 });

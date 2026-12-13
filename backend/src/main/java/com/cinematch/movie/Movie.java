@@ -18,4 +18,4 @@ public record Movie(
     String dataSource,
     String sourceId,
     String sourceUrl,
-    String sourceSnapshot) {}
+    String sourceSnapshot) implements MovieProfile {}

@@ -76,6 +76,7 @@ export interface Profile {
   bio: string;
   preferredGenres: string;
   joinedAt: string;
+  recommendationTracking?: boolean;
 }
 
 export interface LibraryRow {

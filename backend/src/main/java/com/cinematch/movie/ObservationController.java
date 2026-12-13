@@ -1,6 +1,5 @@
 package com.cinematch.movie;
 
-import com.cinematch.auth.AccountMapper;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
 import java.security.Principal;
@@ -11,12 +10,13 @@ import org.springframework.web.server.ResponseStatusException;
 
 @RestController
 public class ObservationController {
-  private final AccountMapper accounts;
   private final RecommendationObservation observations;
+  private final ObservationWriteLimiter writes;
 
-  public ObservationController(AccountMapper accounts, RecommendationObservation observations) {
-    this.accounts = accounts;
+  public ObservationController(
+      RecommendationObservation observations, ObservationWriteLimiter writes) {
     this.observations = observations;
+    this.writes = writes;
   }
 
   public record Event(
@@ -26,30 +26,38 @@ public class ObservationController {
 
   public record Setting(@NotNull Boolean enabled) {}
 
-  private long user(Principal p) {
-    return accounts.findByUsername(p.getName()).id();
-  }
+  public record Exposures(
+      @NotBlank @Size(max = 36) String requestId,
+      @NotEmpty @Size(max = 12) List<@NotNull @Positive Long> movieIds) {}
 
   @PostMapping("/api/me/recommendation-events")
   public Map<String, String> event(Principal p, @Valid @RequestBody Event in) {
-    observations.event(user(p), in.requestId(), in.movieId(), in.event());
+    String username = p.getName();
+    writes.run(username, () -> observations.event(username, in.requestId(), in.movieId(), in.event()));
+    return Map.of("message", "已记录");
+  }
+
+  @PostMapping("/api/me/recommendation-exposures")
+  public Map<String, String> exposures(Principal p, @Valid @RequestBody Exposures in) {
+    String username = p.getName();
+    writes.run(username, () -> observations.expose(username, in.requestId(), in.movieIds()));
     return Map.of("message", "已记录");
   }
 
   @GetMapping("/api/me/recommendation-settings")
   public Setting settings(Principal p) {
-    return new Setting(observations.enabled(user(p)));
+    return new Setting(observations.enabled(p.getName()));
   }
 
   @PutMapping("/api/me/recommendation-settings")
   public Setting settings(Principal p, @Valid @RequestBody Setting in) {
-    observations.setting(user(p), in.enabled());
+    observations.setting(p.getName(), in.enabled());
     return in;
   }
 
   @DeleteMapping("/api/me/recommendation-history")
   public Map<String, String> clear(Principal p) {
-    observations.clear(user(p));
+    observations.clear(p.getName());
     return Map.of("message", "推荐观察记录已清除，片单和评分保留");
   }
 
@@ -67,6 +75,6 @@ public class ObservationController {
         "attributionDays",
         7,
         "retainedRequestsPerUser",
-        200);
+        ObservationRetention.LIMIT);
   }
 }

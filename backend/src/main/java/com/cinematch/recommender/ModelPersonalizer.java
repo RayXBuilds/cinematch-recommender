@@ -2,6 +2,7 @@ package com.cinematch.recommender;
 
 import com.cinematch.library.LibraryMapper;
 import com.cinematch.movie.Movie;
+import com.cinematch.movie.MovieProfile;
 import java.util.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -50,18 +51,18 @@ public class ModelPersonalizer {
   }
 
   public Context status(
-      List<Movie> candidates, List<Movie> history, List<LibraryMapper.Review> reviews) {
+      List<Movie> candidates, List<? extends MovieProfile> history, List<LibraryMapper.Review> reviews) {
     return prepare(candidates, history, reviews, false);
   }
 
   public Context context(
-      List<Movie> candidates, List<Movie> history, List<LibraryMapper.Review> reviews) {
+      List<Movie> candidates, List<? extends MovieProfile> history, List<LibraryMapper.Review> reviews) {
     return prepare(candidates, history, reviews, true);
   }
 
   private Context prepare(
       List<Movie> candidates,
-      List<Movie> history,
+      List<? extends MovieProfile> history,
       List<LibraryMapper.Review> reviews,
       boolean scoreCandidates) {
     var loaded = registry.active();
@@ -71,7 +72,7 @@ public class ModelPersonalizer {
         Map.of(
             "rank", model.artifact().parameters().rank(),
             "trainingItems", model.artifact().itemIds().length);
-    Map<Long, Movie> catalog = new HashMap<>();
+    Map<Long, MovieProfile> catalog = new HashMap<>();
     candidates.forEach(m -> catalog.put(m.id(), m));
     history.forEach(m -> catalog.put(m.id(), m));
     Map<Long, Long> links = new HashMap<>();
@@ -99,46 +100,52 @@ public class ModelPersonalizer {
         loaded.id(), own.size(), links.size(), details, Map.copyOf(scores), Map.copyOf(counts));
   }
 
-  public List<Movie> starters(
-      List<Movie> candidates, List<LibraryMapper.Review> reviews, Set<Long> hidden) {
-    Set<Long> excluded = new HashSet<>(hidden);
-    reviews.forEach(r -> excluded.add(r.movieId()));
+  public List<Movie> starters(List<Movie> candidates, Set<Long> excluded) {
     var loaded = registry.active();
     Map<Long, TrainingData.Mapping> links = new HashMap<>();
     if (loaded != null) loaded.mappings().forEach(m -> links.put(m.movieId(), m));
-    var pool =
-        new ArrayList<>(
-            candidates.stream()
-                .filter(m -> !excluded.contains(m.id()))
-                .filter(
-                    m ->
-                        loaded == null
-                            || (links.containsKey(m.id())
-                                && links.get(m.id()).matches(m)
-                                && loaded.model().contains(links.get(m.id()).itemId())))
-                .sorted(
-                    Comparator.comparingInt(Movie::ratingCount)
-                        .reversed()
-                        .thenComparingLong(Movie::id))
-                .toList());
-    List<Movie> selected = new ArrayList<>();
-    Map<String, Integer> genres = new HashMap<>();
-    while (selected.size() < 12 && !pool.isEmpty()) {
-      Movie best =
-          pool.stream()
-              .min(
-                  Comparator.<Movie>comparingInt(
-                          m ->
-                              Arrays.stream(m.genres().split(","))
-                                  .mapToInt(g -> genres.getOrDefault(g, 0))
-                                  .sum())
-                      .thenComparing(Comparator.comparingInt(Movie::ratingCount).reversed())
-                      .thenComparingLong(Movie::id))
-              .orElseThrow();
-      selected.add(best);
-      pool.remove(best);
-      for (String g : best.genres().split(",")) genres.merge(g, 1, Integer::sum);
+    // Every film in one genre combination receives the same penalty each round.
+    // Only its most popular remaining member can win the tie-break.
+    var groups = new HashMap<String, StarterGroup>();
+    for (var movie : candidates) {
+      if (excluded.contains(movie.id())) continue;
+      if (loaded != null) {
+        var link = links.get(movie.id());
+        if (link == null || !link.matches(movie) || !loaded.model().contains(link.itemId())) continue;
+      }
+      groups.computeIfAbsent(movie.genres(), StarterGroup::new).movies.add(movie);
+    }
+    var selected = new ArrayList<Movie>(12);
+    var counts = new HashMap<String, Integer>();
+    while (selected.size() < 12 && !groups.isEmpty()) {
+      StarterGroup best = null;
+      int lowest = Integer.MAX_VALUE;
+      for (var group : groups.values()) {
+        int penalty = 0;
+        for (String genre : group.genres) penalty += counts.getOrDefault(genre, 0);
+        if (best == null || penalty < lowest || (penalty == lowest
+            && POPULARITY.compare(group.movies.element(), best.movies.element()) < 0)) {
+          best = group;
+          lowest = penalty;
+        }
+      }
+      var chosen = best.movies.remove();
+      selected.add(chosen);
+      for (String genre : best.genres) counts.merge(genre, 1, Integer::sum);
+      if (best.movies.isEmpty()) groups.remove(chosen.genres());
     }
     return selected;
+  }
+
+  private static final Comparator<Movie> POPULARITY =
+      Comparator.comparingInt(Movie::ratingCount).reversed().thenComparingLong(Movie::id);
+
+  private static final class StarterGroup {
+    final String[] genres;
+    final PriorityQueue<Movie> movies = new PriorityQueue<>(POPULARITY);
+
+    StarterGroup(String genres) {
+      this.genres = genres.split(",");
+    }
   }
 }

@@ -27,7 +27,11 @@ public class NeighborService {
   // ends before ALS, content ranking or observation writes.
   @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
   public Evidence load(long user) {
-    List<Review> reviews = library.ratingSummaries(user);
+    return load(user, library.ratingSummaries(user));
+  }
+
+  // The ranking reader already fetched these ratings inside the same snapshot.
+  Evidence load(long user, List<Review> reviews) {
     if (reviews.size() < MIN_SHARED
         || reviews.stream().allMatch(r -> r.stars() == reviews.getFirst().stars()))
       return new Evidence(reviews, Map.of());

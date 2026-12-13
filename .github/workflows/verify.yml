@@ -31,13 +31,15 @@ jobs:
         working-directory: frontend
       - name: H2 and real MySQL API contracts
         run: mvn -B -f backend/pom.xml -Dcinematch.mysql=true verify
+      - run: python3 scripts/check_web_bundle.py
       - run: python3 scripts/import_catalog.py docs/demo-catalog.json
       - run: python3 -m unittest discover -s scripts -p "test_*.py"
       - run: npx playwright install --with-deps chromium
         working-directory: frontend
-      - name: Desktop and mobile browser flows
+      - name: Desktop Vite and mobile packaged JAR browser flows
         env:
           SESSION_JDBC_ENABLED: "true"
+          CINEMATCH_E2E_SPLIT: "true"
         run: npm run test:e2e
         working-directory: frontend
       - name: Build and start actual Compose deployment
@@ -47,6 +49,7 @@ jobs:
           ADMIN_PASSWORD: Ci-model-admin-only-842!
           DATABASE_PASSWORD: ci-only-database-842
           MYSQL_ROOT_PASSWORD: ci-only-root-842
+          MYSQL_PREPARED_STATEMENTS: "true"
           SESSION_JDBC_ENABLED: "true"
           COMPOSE_PROJECT_NAME: cinematch-ci
         run: |

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref } from "vue";
 import { useRecommendationObservation } from "../composables/observation";
-import type { Movie } from "../types";
+import type { Movie, Pick } from "../types";
 import {
   libraryUnavailable,
   movieStatus,
@@ -14,13 +14,10 @@ const props = defineProps<{
   movie: Movie;
   reason?: string;
   index?: number;
-  requestId?: string | null;
+  pick?: Pick;
 }>();
 const card = ref<HTMLElement>();
-const observation = useRecommendationObservation(card, () => ({
-  requestId: props.requestId,
-  movieId: props.movie.id,
-}));
+const observation = useRecommendationObservation(card, () => props.pick);
 const saving = ref(false);
 async function save(id: number) {
   saving.value = true;

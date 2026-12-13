@@ -3,17 +3,32 @@ package com.cinematch;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.cinematch.auth.AccountMapper;
+import com.cinematch.auth.ProfileMapper;
+import com.cinematch.auth.ProfileService;
+import com.cinematch.collection.CollectionService;
+import com.cinematch.config.SnapshotReads;
+import com.cinematch.library.LibraryQueries;
+import com.cinematch.library.LibraryService;
 import com.cinematch.movie.Movie;
+import com.cinematch.movie.MovieProfile;
+import com.cinematch.movie.TopicController;
+import com.cinematch.movie.RecommendationReader;
 import com.cinematch.movie.RecommendationObservation.Experiment;
 import com.cinematch.movie.RecommendationService.Pick;
 import java.net.*;
 import java.net.http.*;
 import java.util.*;
+import java.util.concurrent.*;
 import org.junit.jupiter.api.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.http.HttpStatus;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -30,6 +45,7 @@ class ApiIntegrationTest {
   @Autowired AccountMapper accounts;
   @Autowired PasswordEncoder passwords;
   @Autowired com.cinematch.movie.RecommendationObservation observation;
+  @Autowired com.cinematch.movie.ObservationRetention retention;
   @Autowired org.springframework.jdbc.core.JdbcTemplate jdbc;
   @Autowired com.cinematch.movie.CatalogCache catalogCache;
   HttpClient client;
@@ -45,7 +61,13 @@ class ApiIntegrationTest {
 
   HttpResponse<String> send(String method, String path, Object body, boolean csrf)
       throws Exception {
+    return send(method, path, body, csrf, null);
+  }
+
+  HttpResponse<String> send(String method, String path, Object body, boolean csrf, String version)
+      throws Exception {
     var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api" + path));
+    if (version != null) builder.header("X-Review-Version", version);
     if (csrf)
       builder.header(
           "X-XSRF-TOKEN", read(send("GET", "/session", null, false)).path("csrfToken").asText());
@@ -79,6 +101,128 @@ class ApiIntegrationTest {
     status(
         200,
         send("POST", "/auth/login", "username=" + username + "&password=Test-password-832!", true));
+  }
+
+  @Test
+  void staleReviewCannotOverwriteDeleteOrChangeLibraryStatus() throws Exception {
+    login(newAccount("USER"));
+    String path = "/me/reviews/1";
+    String version = "X-Review-Version";
+    var empty = send("GET", path, null, false).headers().firstValue(version).orElseThrow();
+    var draft = Map.of("stars", 3, "body", "  A🎬  ");
+    var saved = send("PUT", path, draft, true, empty);
+    status(200, saved);
+    var first = read(saved).get("version").asText();
+    assertNotEquals(empty, first);
+    var current = send("GET", path, null, false);
+    assertEquals(first, current.headers().firstValue(version).orElseThrow());
+    assertEquals("A🎬", read(current).get("body").asText());
+    var edited = send("PUT", path, Map.of("stars", 3, "body", "a🎬"), true, first);
+    status(200, edited);
+    String latest = read(edited).get("version").asText();
+    assertNotEquals(first, latest);
+    status(200, send("PUT", "/me/library/1", Map.of("status", "WATCHLIST"), true));
+    status(409, send("PUT", path, draft, true, first));
+    status(409, send("DELETE", path, null, true, first));
+    assertEquals("a🎬", read(send("GET", path, null, false)).get("body").asText());
+    assertEquals("WATCHLIST", read(send("GET", "/me/library/state", null, false))
+        .get("entries").get(0).get("status").asText());
+    status(200, send("DELETE", path, null, true, latest));
+    status(409, send("PUT", path, draft, true, latest));
+    assertEquals(empty, send("GET", path, null, false).headers().firstValue(version).orElseThrow());
+  }
+
+  @Test
+  void onlyOneFirstReviewCanUseTheEmptyVersion(@Autowired LibraryService service) throws Exception {
+    String username = newAccount("USER");
+    login(username);
+    String empty = send("GET", "/me/reviews/1", null, false)
+        .headers().firstValue("X-Review-Version").orElseThrow();
+    var start = new CyclicBarrier(2);
+    try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+      var results = new ArrayList<Future<Integer>>();
+      for (int stars : List.of(1, 5)) {
+        results.add(pool.submit(() -> {
+          start.await(5, TimeUnit.SECONDS);
+          try {
+            service.review(username, 1, stars, "", empty);
+            return 200;
+          } catch (ResponseStatusException ex) {
+            return ex.getStatusCode().value();
+          }
+        }));
+      }
+      var codes = new ArrayList<Integer>();
+      for (var result : results) codes.add(result.get(10, TimeUnit.SECONDS));
+      Collections.sort(codes);
+      assertEquals(List.of(200, 409), codes);
+    }
+  }
+
+  @Test
+  void conditionalUndoRejectsAnEntireStaleBatch() throws Exception {
+    login(newAccount("USER"));
+    String path = "/me/library/restore";
+    var entries = List.of(Map.of("movieId", 1, "status", "WATCHED"),
+        Map.of("movieId", 2, "status", "WATCHED"));
+    var restore = Map.of("entries", entries, "expectedStatus", "REMOVE");
+    status(400, send("PUT", path, Map.of("entries", entries, "expectedStatus", "UNKNOWN"), true));
+    status(200, send("PUT", "/me/library/2", Map.of("status", "WATCHLIST"), true));
+    status(409, send("PUT", path, restore, true));
+    status(409, send("PUT", path, Map.of("entries", entries, "expectedStatus", "WATCHLIST"), true));
+    var before = read(send("GET", "/me/library/state", null, false)).get("entries");
+    assertEquals(1, before.size());
+    assertEquals("WATCHLIST", before.get(0).get("status").asText());
+    status(200, send("DELETE", "/me/library/2", null, true));
+    status(200, send("PUT", path, restore, true));
+    status(200, send("PUT", "/me/library/2", Map.of("status", "WATCHLIST"), true));
+    var newer = Map.of("entries", List.of(Map.of("movieId", 1), Map.of("movieId", 2)),
+        "expectedStatus", "WATCHED");
+    status(409, send("PUT", path, newer, true));
+    assertEquals(2, read(send("GET", "/me/library/state", null, false)).get("entries").size());
+    status(200, send("PUT", "/me/library/2", Map.of("status", "WATCHED"), true));
+    status(200, send("PUT", path, newer, true));
+    assertTrue(read(send("GET", "/me/library/state", null, false)).get("entries").isEmpty());
+  }
+
+  @Test
+  void publicReviewsDistinguishUnknownMoviesAndKeepTwentyWrittenReviews() throws Exception {
+    String prefix = UUID.randomUUID().toString();
+    status(404, send("GET", "/movies/99999999/reviews", null, false));
+    jdbc.update("""
+        INSERT INTO movies(title,original_title,release_year,genres,runtime,director,country,
+                           synopsis,poster_url,backdrop_url)
+        VALUES(?,'',2020,'剧情',90,'导演','中国','','','')
+        """, prefix);
+    long movie = jdbc.queryForObject("SELECT id FROM movies WHERE title=?", Long.class, prefix);
+    String path = "/movies/" + movie + "/reviews";
+    try {
+      var empty = send("GET", path, null, false);
+      status(200, empty);
+      assertTrue(read(empty).isArray() && read(empty).isEmpty());
+      for (int i = 0; i <= 21; i++) {
+        String name = prefix + i;
+        accounts.insert(name, "观众" + i, "fixture", "USER");
+        jdbc.update("""
+            INSERT INTO reviews(user_id,movie_id,stars,body,updated_at) VALUES(?,?,4,?,?)
+            """, accounts.findId(name), movie, i == 0 ? "" : "短评" + i,
+            i == 21 ? "2026-02-02 00:00:00" : "2026-02-01 00:00:00");
+        if (i == 0) assertEquals("[]", send("GET", path, null, false).body());
+      }
+      var reviews = read(send("GET", path, null, false));
+      assertEquals(20, reviews.size());
+      for (int j = 0; j < 20; j++) {
+        int author = j == 0 ? 21 : j;
+        var review = reviews.get(j);
+        assertEquals(3, review.size());
+        assertEquals("观众" + author, review.path("displayName").asText());
+        assertEquals("短评" + author, review.path("body").asText());
+        assertEquals(4, review.path("stars").asInt());
+      }
+    } finally {
+      jdbc.update("DELETE FROM movies WHERE id=?", movie);
+      jdbc.update("DELETE FROM users WHERE username LIKE ?", prefix + "%");
+    }
   }
 
   @Test
@@ -137,6 +281,23 @@ class ApiIntegrationTest {
   }
 
   @Test
+  void missingAccountCannotReadOrChangePrivateDataWithAnOldSession() throws Exception {
+    String name = newAccount("USER");
+    login(name);
+    assertEquals(1, jdbc.update("DELETE FROM users WHERE username=?", name));
+    assertTrue(read(send("GET", "/session", null, false)).path("user").isNull());
+    for (String path : List.of("/me/library/state", "/me/library/summary", "/me/library/page",
+        "/me/library/page?page=2", "/me/reviews/1", "/me/profile", "/me/collections",
+        "/me/collections/choices", "/me/collections/missing", "/me/collections/missing/export",
+        "/me/feedback", "/me/feedback/page", "/me/recommendation-settings", "/me/recommendations/starters", "/recommendations/status"))
+      status(401, send("GET", path, null, false));
+    status(401, send("PUT", "/me/recommendation-settings", Map.of("enabled", false), true));
+    status(401, send("DELETE", "/me/recommendation-history", null, true));
+    status(401, send("PUT", "/me/feedback/1", null, true));
+    status(401, send("PUT", "/me/library/1", Map.of("status", "WATCHLIST"), true));
+  }
+
+  @Test
   void libraryIsIsolatedAndUpsertsAreIdempotent() throws Exception {
     login(newAccount("USER"));
     status(200, send("PUT", "/me/library/1", Map.of("status", "WATCHLIST"), true));
@@ -174,6 +335,202 @@ class ApiIntegrationTest {
     var result = read(send("GET", "/recommendations", null, false));
     assertTrue(result.toString().contains("因为你偏爱"));
     for (var pick : result) assertNotEquals(1, pick.path("movie").path("id").asLong());
+  }
+
+  @Test
+  void publicRankingStillUsesFreshAccountStateAndDistinctObservationIds(
+      @Autowired RecommendationReader reader) throws Exception {
+    String name = newAccount("USER");
+    long owner = accounts.findByUsername(name).id();
+    login(name);
+    String path = "/recommendations/page";
+    var first = read(send("GET", path, null, false)).path("picks").get(0);
+    var second = read(send("GET", path, null, false)).path("picks").get(0);
+    long movie = first.path("movie").path("id").asLong();
+    assertEquals(first.path("movie"), second.path("movie"));
+    assertNotEquals(first.path("requestId").asText(), second.path("requestId").asText());
+    observation.setting(name, false);
+    assertTrue(read(send("GET", path, null, false)).path("picks").get(0).path("requestId").isNull());
+    status(200, send("PUT", "/me/feedback/" + movie, null, true));
+    assertEquals(Set.of(movie), reader.forRanking(name).hidden());
+    for (var pick : read(send("GET", path, null, false)).path("picks"))
+      assertNotEquals(movie, pick.path("movie").path("id").asLong());
+    status(200, send("DELETE", "/me/feedback/" + movie, null, true));
+    assertEquals(movie, read(send("GET", path, null, false))
+        .path("picks").get(0).path("movie").path("id").asLong());
+    status(200, send("PUT", "/me/profile",
+        Map.of("displayName", "测试", "bio", "", "preferredGenres", List.of("科幻")), true));
+    var inputs = reader.forRanking(name);
+    assertEquals("科幻", inputs.preferences().preferredGenres());
+    assertFalse(inputs.preferences().tracking());
+    assertTrue(inputs.hidden().isEmpty());
+    assertEquals(2, jdbc.queryForObject(
+        "SELECT COUNT(*) FROM recommendation_runs WHERE user_id=?", Integer.class, owner));
+  }
+
+  @Test
+  void personalReadsDoNotMixTablesFromBeforeAndAfterAnotherCommit(
+      @Autowired SnapshotReads snapshots,
+      @Autowired PlatformTransactionManager transactions,
+      @Autowired LibraryService library,
+      @Autowired LibraryQueries queries,
+      @Autowired RecommendationReader reader) {
+    String username = newAccount("USER");
+    long user = accounts.findByUsername(username).id();
+    var writer = new TransactionTemplate(transactions);
+    writer.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+    snapshots.read(() -> {
+      assertEquals(0, jdbc.queryForObject(
+          "SELECT COUNT(*) FROM reviews WHERE user_id=?", Integer.class, user));
+      // Commit on another connection after the first read and before accessing library_entries.
+      writer.executeWithoutResult(tx -> library.review(user, 1, 5, "只在完整片单显示"));
+      assertTrue(queries.state(username).entries().isEmpty());
+      assertTrue(reader.forStatus(username).movies().isEmpty());
+      return null;
+    });
+    var updated = reader.forRanking(username);
+    assertEquals(1, updated.entries().size());
+    assertEquals(1, updated.evidence().reviews().size());
+    assertEquals("", updated.evidence().reviews().getFirst().body());
+    assertEquals(List.of(1L), updated.history().stream().map(MovieProfile::id).toList());
+  }
+
+  private static MovieProfile.Saved savedProfile(Movie m) {
+    return new MovieProfile.Saved(m.id(), m.title(), m.releaseYear(), m.genres(), m.director(),
+        m.country(), m.sourceUrl());
+  }
+
+  @Test
+  @org.springframework.transaction.annotation.Transactional
+  void unlistedReviewKeepsItsModelIdentityAndFullLibraryDetails(
+      @Autowired com.cinematch.library.LibraryMapper library,
+      @Autowired RecommendationReader reader) {
+    String username = newAccount("USER");
+    long owner = accounts.findByUsername(username).id();
+    library.review(owner, 1, 4, "仅保留评分和短评");
+    jdbc.update("""
+        UPDATE movies SET listed=FALSE, title='重映版', release_year=2024, genres='动画,科幻',
+            director='导演甲', country='中国', source_url='source/updated', synopsis='完整简介'
+        WHERE id=1
+        """);
+    var expected = new MovieProfile.Saved(1, "重映版", 2024, "动画,科幻", "导演甲", "中国", "source/updated");
+    var ranking = reader.forRanking(username);
+    assertTrue(ranking.entries().isEmpty());
+    assertEquals(List.of(expected), ranking.history());
+    assertEquals(ranking.history(), reader.forStatus(username).movies());
+    assertEquals("", ranking.evidence().reviews().getFirst().body());
+    var full = library.preferenceMovies(owner).getFirst();
+    assertEquals(expected, savedProfile(full));
+    assertEquals("完整简介", full.synopsis());
+    assertEquals("仅保留评分和短评", library.reviews(owner).getFirst().body());
+  }
+
+  @Test
+  void combinedSignalsMatchSeparateReadsWithTiesAndOverlaps(
+      @Autowired RecommendationReader reader,
+      @Autowired com.cinematch.movie.MovieMapper movies,
+      @Autowired com.cinematch.library.LibraryMapper library) {
+    String username = newAccount("USER");
+    long owner = accounts.findByUsername(username).id();
+    long other = accounts.findByUsername(newAccount("USER")).id();
+    for (long id : List.of(owner, other)) {
+      for (int movie = 1; movie <= 18; movie++) {
+        if (movie % 3 != 0) library.save(id, movie, movie % 2 == 0 ? "WATCHLIST" : "WATCHED");
+        if (movie % 4 != 0) library.review(id, movie, movie % 5 + 1, "不应读取的短评");
+        if (movie % 2 != 0)
+          jdbc.update("INSERT INTO recommendation_feedback(user_id,movie_id) VALUES(?,?)", id, movie);
+      }
+    }
+    // Ties, distinct update orders, and the same film in all three branches.
+    jdbc.update("UPDATE library_entries SET updated_at='2025-01-01 00:00:00' WHERE user_id=?", owner);
+    jdbc.update("UPDATE reviews SET updated_at='2025-01-02 00:00:00' WHERE user_id=?", owner);
+    jdbc.update("UPDATE library_entries SET updated_at='2025-01-03 00:00:00' WHERE user_id=? AND movie_id=2", owner);
+    jdbc.update("UPDATE reviews SET updated_at='2025-01-04 00:00:00' WHERE user_id=? AND movie_id=1", owner);
+    observation.setting(username, false);
+    jdbc.update("UPDATE user_profiles SET preferred_genres='动画,剧情' WHERE user_id=?", owner);
+    var inputs = reader.forRanking(username);
+    assertEquals(library.entries(owner), inputs.entries());
+    assertEquals(library.ratingSummaries(owner), inputs.evidence().reviews());
+    // Compare all record fields against the independent detail query. Only 12 has neither signal.
+    var expected = java.util.stream.LongStream.rangeClosed(1, 18)
+        .filter(id -> id % 3 != 0 || id % 4 != 0)
+        .mapToObj(movies::find).toList();
+    assertEquals(expected, library.preferenceMovies(owner));
+    assertEquals(expected.stream().map(ApiIntegrationTest::savedProfile).toList(), inputs.history());
+    assertEquals(Set.of(1L, 3L, 5L, 7L, 9L, 11L, 13L, 15L, 17L), inputs.hidden());
+    assertEquals("动画,剧情", inputs.preferences().preferredGenres());
+    assertFalse(inputs.preferences().tracking());
+  }
+
+  @Test
+  @org.springframework.transaction.annotation.Transactional
+  void longHistoryRetainsIndependentListOrdersAndEverySignal(
+      @Autowired ProfileMapper profiles,
+      @Autowired RecommendationReader reader,
+      @Autowired com.cinematch.library.LibraryMapper library) {
+    int count = 513;
+    jdbc.batchUpdate("""
+        INSERT INTO movies(title,original_title,release_year,genres,runtime,director,country,
+                           synopsis,poster_url,backdrop_url)
+        VALUES(?,'',2020,'剧情',90,'导演','中国','','','')
+        """, java.util.stream.IntStream.rangeClosed(1, count)
+            .mapToObj(i -> new Object[] {"历史电影" + i}).toList());
+    record Size(int entries, int ratings) {}
+    for (var size : List.of(new Size(count, 371), new Size(0, count), new Size(count, 0))) {
+      String username = newAccount("USER");
+      long user = accounts.findByUsername(username).id();
+      jdbc.update("""
+          INSERT INTO library_entries(user_id, movie_id, status, updated_at)
+          SELECT ?, id, 'WATCHLIST', '2026-01-01 00:00:00' FROM movies ORDER BY id LIMIT ?
+          """, user, size.entries());
+      jdbc.update("""
+          INSERT INTO reviews(user_id, movie_id, stars, body, updated_at)
+          SELECT ?, id, 3, '保留在片单', '2026-01-01 00:00:00' FROM movies ORDER BY id LIMIT ?
+          """, user, size.ratings());
+      jdbc.update("UPDATE reviews SET updated_at='2026-01-02 00:00:00' WHERE user_id=? AND movie_id=1", user);
+      if (size.entries() > 0) {
+        profiles.save(user, "", "剧情");
+        observation.setting(username, false);
+        jdbc.update("INSERT INTO recommendation_feedback(user_id,movie_id) VALUES(?,1)", user);
+      }
+
+      var inputs = reader.forRanking(username);
+      assertEquals(size.entries(), inputs.entries().size());
+      assertEquals(size.ratings(), inputs.evidence().reviews().size());
+      assertEquals(library.entries(user), inputs.entries());
+      assertEquals(library.ratingSummaries(user), inputs.evidence().reviews());
+      assertEquals(Math.max(size.entries(), size.ratings()), inputs.history().size());
+      assertEquals(size.entries() > 0 ? Set.of(1L) : Set.of(), inputs.hidden());
+      assertEquals(size.entries() > 0 ? new ProfileMapper.Preferences("剧情", false)
+          : new ProfileMapper.Preferences("", true), inputs.preferences());
+    }
+  }
+
+  @Test
+  void historyAndStartersUseDistinctAccountScopedSets(@Autowired LibraryService library,
+      @Autowired RecommendationReader reader) {
+    String username = newAccount("USER");
+    long owner = accounts.findByUsername(username).id();
+    String otherName = newAccount("USER");
+    long other = accounts.findByUsername(otherName).id();
+    assertTrue(reader.starterExclusions(username).isEmpty());
+    library.review(other, 5, 2, "");
+    library.save(owner, 4, "WATCHLIST");
+    library.review(owner, 2, 5, "保留评分");
+    library.remove(owner, 2);
+    library.review(owner, 1, 3, "片单和评分重叠");
+    jdbc.update("INSERT INTO recommendation_feedback(user_id,movie_id) VALUES(?,1),(?,3),(?,6)",
+        owner, owner, other);
+    var inputs = reader.forRanking(username);
+    assertEquals(List.of(1L, 2L, 4L), inputs.history().stream().map(MovieProfile::id).toList());
+    assertEquals(library.snapshot(owner).movies().stream().map(ApiIntegrationTest::savedProfile).toList(),
+        inputs.history());
+    var status = reader.forStatus(username);
+    assertEquals(inputs.history(), status.movies());
+    assertEquals(Set.copyOf(inputs.evidence().reviews()), Set.copyOf(status.reviews()));
+    assertEquals(Set.of(1L, 3L), inputs.hidden());
+    assertEquals(Set.of(1L, 2L, 3L), reader.starterExclusions(username));
+    assertEquals(Set.of(5L, 6L), reader.starterExclusions(otherName));
   }
 
   @Test
@@ -362,6 +719,52 @@ class ApiIntegrationTest {
   }
 
   @Test
+  void hiddenMoviePagesMatchFullOrderAndUseOnlyIdAndTitle(
+      @Autowired com.cinematch.movie.ObservationWriteLimiter writes) throws Exception {
+    String name = newAccount("USER");
+    login(name);
+    String path = "/me/feedback/page";
+    assertEquals(0, read(send("GET", path, null, false)).path("total").asLong());
+    status(400, send("GET", path + "?page=0", null, false));
+    status(400, send("GET", path + "?size=49", null, false));
+    status(404, send("PUT", "/me/feedback/99999999", null, true));
+    long before = writes.snapshot().immediate();
+    status(200, send("PUT", "/me/feedback/1?requestId=" + UUID.randomUUID(), null, true));
+    assertEquals(before + 1, writes.snapshot().immediate());
+    for (int i = 2; i <= 7; i++) status(200, send("PUT", "/me/feedback/" + i, null, true));
+    var all = read(send("GET", "/me/feedback", null, false));
+    assertEquals(7, all.size());
+    for (int page : List.of(1, 2, 10000)) {
+      var result = read(send("GET", path + "?page=" + page, null, false));
+      assertEquals(7, result.path("total").asLong());
+      var rows = result.path("items");
+      assertEquals(page == 1 ? 5 : page == 2 ? 2 : 0, rows.size());
+      for (int i = 0; i < rows.size(); i++) {
+        assertEquals(2, rows.get(i).size());
+        var movie = all.get((page - 1) * 5 + i);
+        assertEquals(movie.path("title"), rows.get(i).path("title"));
+        assertEquals(movie.path("id"), rows.get(i).path("id"));
+      }
+    }
+    login(newAccount("USER"));
+    assertEquals(0, read(send("GET", path, null, false)).path("total").asLong());
+  }
+
+  @Test
+  void emptyRecommendationsDoNotEnterTheWriteQueue(
+      @Autowired com.cinematch.movie.ObservationWriteLimiter writes) throws Exception {
+    String name = newAccount("USER");
+    login(name);
+    jdbc.update("INSERT INTO recommendation_feedback(user_id,movie_id) SELECT ?,id FROM movies",
+        accounts.findId(name));
+    var before = writes.snapshot();
+    var response = send("GET", "/recommendations/page", null, false);
+    status(200, response);
+    assertEquals(0, read(response).path("picks").size());
+    assertEquals(before, writes.snapshot());
+  }
+
+  @Test
   void recommendationFeedbackIsRestorableAndScopedToCurrentUser() throws Exception {
     String first = newAccount("USER");
     login(first);
@@ -458,6 +861,204 @@ class ApiIntegrationTest {
   }
 
   @Test
+  void concurrentMetadataEditsMergeIndependentFieldsAndRejectOverlaps(
+      @Autowired CollectionService service) throws Exception {
+    String username = newAccount("USER");
+    long user = accounts.findId(username);
+    String id = service.create(username, "原名", "", List.of(1L)).id();
+    var start = new CyclicBarrier(2);
+    try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+      var rename = pool.submit(() -> {
+        start.await(5, TimeUnit.SECONDS);
+        return service.details(user, id, "新名", "", "原名", "");
+      });
+      var describe = pool.submit(() -> {
+        start.await(5, TimeUnit.SECONDS);
+        return service.details(user, id, "原名", "介绍", "原名", "");
+      });
+      rename.get(10, TimeUnit.SECONDS);
+      describe.get(10, TimeUnit.SECONDS);
+    }
+    var saved = service.page(username, id, 1, 5).collection();
+    assertEquals("新名", saved.name());
+    assertEquals("介绍", saved.description());
+    login(username);
+    String path = "/me/collections/" + id + "/details";
+    status(409, send("PUT", path, Map.of("name", "冲突", "description", "不应保存",
+        "previousName", "原名", "previousDescription", "介绍"), true));
+    status(400, send("PUT", path, Map.of("name", "无效", "description", "",
+        "previousName", "原名"), true));
+    assertEquals(saved, service.page(username, id, 1, 5).collection());
+    // An identical retry is safe even when the previous response was lost.
+    assertEquals(saved, service.details(user, id, "新名", "介绍", "原名", ""));
+    login(newAccount("USER"));
+    status(404, send("PUT", path, Map.of("name", "冲突", "description", "",
+        "previousName", "原名", "previousDescription", ""), true));
+  }
+
+  @Test
+  void simultaneousProfileEditsPreserveIndependentFields(@Autowired ProfileService service)
+      throws Exception {
+    String username = newAccount("USER");
+    var original = new ProfileService.Original("测试影迷", "", "");
+    var start = new CyclicBarrier(2);
+    try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+      var first = pool.submit(() -> {
+        start.await(5, TimeUnit.SECONDS);
+        return service.save(username, "新昵称", "", List.of(), original);
+      });
+      var second = pool.submit(() -> {
+        start.await(5, TimeUnit.SECONDS);
+        return service.save(username, "测试影迷", " 新简介 ", List.of("动画", "动画"), original);
+      });
+      first.get(10, TimeUnit.SECONDS);
+      second.get(10, TimeUnit.SECONDS);
+    }
+    var saved = service.get(username);
+    assertEquals("新昵称", saved.displayName());
+    assertEquals("新简介", saved.bio());
+    assertEquals("动画", saved.preferredGenres());
+    assertEquals(saved, service.save(username, "新昵称", "", List.of(), original));
+  }
+
+  @Test
+  void staleProfileEditsAreAtomicAndDoNotChangeTracking() throws Exception {
+    String username = newAccount("USER");
+    login(username);
+    String path = "/me/profile";
+    var original = Map.of("displayName", "测试影迷", "bio", "", "preferredGenres", "");
+    var unchanged = Map.of("displayName", "测试影迷", "bio", "", "preferredGenres", List.of(),
+        "previous", original);
+    status(200, send("PUT", path, unchanged, true));
+    assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM user_profiles WHERE user_id=?",
+        Integer.class, accounts.findId(username)));
+    status(200, send("PUT", "/me/recommendation-settings", Map.of("enabled", false), true));
+    status(200, send("PUT", path, Map.of("displayName", "测试影迷", "bio", "ABC",
+        "preferredGenres", List.of("科幻"), "previous", original), true));
+    var saved = read(send("GET", path, null, false));
+    assertFalse(saved.get("recommendationTracking").asBoolean());
+    for (var update : List.of(
+        Map.of("displayName", "不应保存", "bio", "abc", "preferredGenres", List.of(),
+            "previous", original),
+        Map.of("displayName", "不应保存", "bio", "", "preferredGenres", List.of("动画"),
+            "previous", original))) {
+      status(409, send("PUT", path, update, true));
+      assertEquals(saved, read(send("GET", path, null, false)));
+    }
+    status(400, send("PUT", path, Map.of("displayName", "不应保存", "bio", "",
+        "preferredGenres", List.of(), "previous", Map.of("bio", "ABC")), true));
+    var renamed = send("PUT", path, Map.of("displayName", "新昵称", "bio", "",
+        "preferredGenres", List.of(), "previous", original), true);
+    status(200, renamed);
+    assertEquals("新昵称", read(renamed).get("displayName").asText());
+    assertEquals("ABC", read(renamed).get("bio").asText());
+    assertEquals("科幻", read(renamed).get("preferredGenres").asText());
+    assertFalse(read(renamed).get("recommendationTracking").asBoolean());
+    assertEquals(read(renamed), read(send("GET", path, null, false)));
+  }
+
+  @Test
+  void profileReportsTrackingWithoutAllowingProfileWritesToChangeIt() throws Exception {
+    login(newAccount("USER"));
+    String path = "/me/profile";
+    assertTrue(read(send("GET", path, null, false)).get("recommendationTracking").asBoolean());
+    status(200, send("PUT", "/me/recommendation-settings", Map.of("enabled", false), true));
+    assertFalse(read(send("GET", path, null, false)).get("recommendationTracking").asBoolean());
+    var input = Map.of("displayName", "新昵称", "bio", "", "preferredGenres", List.of());
+    assertFalse(read(send("PUT", path, input, true)).get("recommendationTracking").asBoolean());
+    status(400, send("PUT", path, Map.of("displayName", "新昵称", "bio", "",
+        "preferredGenres", List.of(), "recommendationTracking", true), true));
+    assertFalse(read(send("GET", "/me/recommendation-settings", null, false)).get("enabled").asBoolean());
+  }
+
+  @Test
+  void concurrentEditsPreserveTheFirstNoteAndIdenticalRetriesAreNoOps(
+      @Autowired CollectionService service) throws Exception {
+    String username = newAccount("USER");
+    long user = accounts.findId(username);
+    String id = service.create(username, "并发备注", "", List.of(1L)).id();
+    var start = new CyclicBarrier(2);
+    Callable<String> edit = () -> {
+      start.await(5, TimeUnit.SECONDS);
+      try {
+        return service.note(user, id, 1L, UUID.randomUUID().toString(), "");
+      } catch (ResponseStatusException e) {
+        assertEquals(HttpStatus.CONFLICT, e.getStatusCode());
+        return null;
+      }
+    };
+    try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+      var first = pool.submit(edit);
+      var second = pool.submit(edit);
+      String one = first.get(10, TimeUnit.SECONDS);
+      String two = second.get(10, TimeUnit.SECONDS);
+      assertNotEquals(one == null, two == null);
+      String saved = one == null ? two : one;
+      assertEquals(saved, service.export(username, id).items().getFirst().note());
+      assertEquals(saved, service.note(user, id, 1, saved, ""));
+    }
+  }
+
+  @Test
+  void createAndFillIsAtomicAndOnlyOneWriterCanClaimLastSlot(
+      @Autowired CollectionService service) throws Exception {
+    String username = newAccount("USER");
+    assertThrows(ResponseStatusException.class,
+        () -> service.create(username, "不应残留", "", List.of(1L, 9999999L)));
+    assertTrue(service.choices(username).isEmpty());
+    for (int i = 0; i < 49; i++) service.create(username, "片单" + i, "", List.of());
+    var start = new CyclicBarrier(2);
+    Callable<Boolean> create = () -> {
+      start.await(5, TimeUnit.SECONDS);
+      try {
+        var shelf = service.create(username, "最后一张", "", List.of(3L, 1L, 3L));
+        assertEquals(2, shelf.movieCount());
+        return true;
+      } catch (ResponseStatusException e) {
+        assertEquals(HttpStatus.BAD_REQUEST, e.getStatusCode());
+        return false;
+      }
+    };
+    try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+      var one = pool.submit(create);
+      var two = pool.submit(create);
+      assertNotEquals(one.get(10, TimeUnit.SECONDS), two.get(10, TimeUnit.SECONDS));
+    }
+    var choices = service.choices(username);
+    assertEquals(50, choices.size());
+    assertEquals(choices, service.list(username).stream()
+        .map(s -> new CollectionService.Choice(s.id(), s.name())).toList());
+  }
+
+  @Test
+  void collectionPickerCreatesOneCompletePrivateShelfOrNothing() throws Exception {
+    login(newAccount("USER"));
+    String root = "/me/collections";
+    String create = root + "/with-movies";
+    String choices = root + "/choices";
+    var data = Map.of("name", " 重看 ", "movieIds", List.of(3, 1, 3, 2));
+    status(403, send("POST", create, data, false));
+    for (var ids : List.of(List.of(), List.of(0), Collections.nCopies(101, 1)))
+      status(400, send("POST", create, Map.of("name", "重看", "movieIds", ids), true));
+    status(404, send("POST", create, Map.of("name", "重看", "movieIds", List.of(1, 99999999)), true));
+    assertEquals("[]", send("GET", choices, null, false).body());
+    var response = send("POST", create, data, true);
+    status(201, response);
+    var shelf = read(response);
+    assertEquals(3, shelf.path("movieCount").asInt());
+    var list = read(send("GET", choices, null, false));
+    assertEquals(1, list.size());
+    assertEquals(2, list.get(0).size());
+    assertEquals(shelf.path("id"), list.get(0).path("id"));
+    assertEquals("重看", list.get(0).path("name").asText());
+    var items = read(send("GET", root + "/" + shelf.path("id").asText(), null, false)).path("items");
+    assertEquals(List.of(3, 1, 2), items.values().stream()
+        .map(row -> row.path("movie").path("id").asInt()).toList());
+    login(newAccount("USER"));
+    assertEquals("[]", send("GET", choices, null, false).body());
+  }
+
+  @Test
   void namedCollectionsArePrivateAtomicOrderedAndExportable() throws Exception {
     String owner = newAccount("USER");
     login(owner);
@@ -468,16 +1069,38 @@ class ApiIntegrationTest {
     status(201, created);
     String id = read(created).path("id").asText();
     String path = "/me/collections/" + id;
+    var empty = read(send("GET", path, null, false));
+    assertEquals(0, empty.path("total").asInt());
+    assertEquals("/images/placeholder.svg", empty.path("collection").path("coverUrl").asText());
     status(200, send("POST", path + "/movies", Map.of("movieIds", List.of(1, 2, 1)), true));
     status(404, send("POST", path + "/movies", Map.of("movieIds", List.of(3, 99999999)), true));
     var detail = read(send("GET", path + "?size=1", null, false));
     assertEquals(2, detail.path("total").asInt());
     assertEquals(1, detail.path("items").size());
     assertEquals("周末电影", detail.path("collection").path("name").asText());
+    var overflow = read(send("GET", path + "?page=10000", null, false));
+    assertEquals(2, overflow.path("total").asLong());
+    assertEquals(0, overflow.path("items").size());
+    assertEquals(detail.path("collection"), overflow.path("collection"));
+    status(400, send("PUT", path + "/cover", Map.of("movieId", 3), true));
+    var cover = read(send("PUT", path + "/cover", Map.of("movieId", 1), true));
+    assertEquals(1, cover.path("coverMovieId").asLong());
+    assertEquals("周末电影", cover.path("name").asText());
+    var info = Map.of("name", " 重看 ", "description", "保留封面");
+    var edited = read(send("PUT", path + "/details", info, true));
+    assertEquals("重看", edited.path("name").asText());
+    assertEquals(1, edited.path("coverMovieId").asLong());
     status(
         400, send("PUT", path, Map.of("name", "周末电影", "description", "", "coverMovieId", 3), true));
     status(
         200, send("PUT", path, Map.of("name", "周末电影", "description", "", "coverMovieId", 2), true));
+    String notePath = path + "/movies/2";
+    assertEquals("ABC", read(send("PUT", notePath,
+        Map.of("note", " ABC ", "previousNote", ""), true)).path("note").asText());
+    status(409, send("PUT", notePath, Map.of("note", "覆盖", "previousNote", "abc"), true));
+    status(409, send("PUT", notePath, Map.of("note", "覆盖", "previousNote", ""), true));
+    status(200, send("PUT", notePath, Map.of("note", "", "previousNote", "ABC"), true));
+    status(404, send("PUT", path + "/movies/3", Map.of("note", "未加入"), true));
     status(200, send("PUT", path + "/movies/2", Map.of("note", " 重看这一个场景 "), true));
     status(200, send("POST", path + "/movies/2/move", Map.of("direction", "up"), true));
     var exported = read(send("GET", path + "/export", null, false));
@@ -486,6 +1109,10 @@ class ApiIntegrationTest {
     assertEquals("重看这一个场景", exported.path("items").get(0).path("note").asText());
     login(newAccount("USER"));
     assertEquals(0, read(send("GET", "/me/collections", null, false)).size());
+    status(404, send("GET", path, null, false));
+    status(404, send("PUT", path + "/cover", Map.of("movieId", 1), true));
+    status(404, send("PUT", path + "/details", info, true));
+    status(404, send("PUT", notePath, Map.of("note", "他人", "previousNote", ""), true));
     status(404, send("GET", path + "/export", null, false));
     status(404, send("POST", path + "/movies", Map.of("movieIds", List.of(3)), true));
     status(404, send("DELETE", path, null, true));
@@ -497,6 +1124,55 @@ class ApiIntegrationTest {
     status(200, send("DELETE", path, null, true));
     assertEquals(5, read(send("GET", "/me/reviews/2", null, false)).path("stars").asInt());
     status(404, send("GET", path, null, false));
+  }
+
+  @Test
+  void libraryReadsHandleEmptyResultsTiesAndFilteredPageOverflow() throws Exception {
+    String name = newAccount("USER");
+    login(name);
+    long user = accounts.findId(name);
+    var empty = read(send("GET", "/me/library/summary", null, false));
+    assertTrue(empty.path("average").isNull());
+    assertEquals(0, empty.path("rated").asLong());
+    assertEquals(0, empty.path("genres").size());
+    jdbc.update("""
+        INSERT INTO library_entries(user_id,movie_id,status,updated_at)
+        SELECT ?,id,'WATCHED','2025-01-01 00:00:00' FROM movies WHERE id IN (1,2,3)
+        """, user);
+    jdbc.update("""
+        INSERT INTO reviews(user_id,movie_id,stars,updated_at)
+        SELECT ?,id,4,'2025-01-01 00:00:00' FROM movies WHERE id IN (2,3,4)
+        """, user);
+    var state = read(send("GET", "/me/library/state", null, false));
+    assertEquals(3, state.path("entries").get(0).path("movieId").asLong());
+    assertEquals(4, state.path("reviews").get(0).path("movieId").asLong());
+    var rated = read(send("GET", "/me/library/page?tab=RATED&sort=rating&page=3&size=1", null, false));
+    assertEquals(3, rated.path("total").asLong());
+    assertEquals(4, rated.path("items").get(0).path("movie").path("id").asLong());
+    assertTrue(rated.path("items").get(0).path("status").isNull());
+    var filtered = "/me/library/page?tab=WATCHED&sort=title&q=Interstellar&size=1";
+    var first = read(send("GET", filtered, null, false));
+    assertEquals(1, first.path("total").asLong());
+    assertTrue(first.path("items").get(0).path("stars").isNull());
+    var beyond = read(send("GET", filtered + "&page=2", null, false));
+    assertEquals(1, beyond.path("total").asLong());
+    assertEquals(0, beyond.path("items").size());
+    var recent = read(send("GET", "/me/library/page?size=1&page=2", null, false));
+    assertEquals(3, recent.path("total").asLong());
+    assertEquals(2, recent.path("items").get(0).path("movie").path("id").asLong());
+    for (var tab : List.of("RATED", "ALL", "WATCHED", "WATCHLIST")) {
+      var overflow = read(send("GET", "/me/library/page?sort=rating&page=10000&tab=" + tab, null, false));
+      assertEquals(tab.equals("WATCHLIST") ? 0 : 3, overflow.path("total").asLong());
+      assertEquals(0, overflow.path("items").size());
+    }
+    var none = read(send("GET", "/me/library/page?q=NonexistentFilm&page=2", null, false));
+    assertEquals(0, none.path("total").asLong());
+    assertEquals(0, none.path("items").size());
+    var summary = read(send("GET", "/me/library/summary", null, false));
+    assertEquals(3, summary.path("watched").asLong());
+    assertEquals(3, summary.path("rated").asLong());
+    assertEquals(jdbc.queryForObject("SELECT SUM(runtime) FROM movies WHERE id IN (1,2,3)",
+        Long.class).longValue(), summary.path("minutes").asLong());
   }
 
   @Test
@@ -567,6 +1243,34 @@ class ApiIntegrationTest {
             "yearFrom=2020&yearTo=1990",
             "maxRuntime=121",
             "genre=invalid")) status(400, send("GET", "/movies?" + invalid, null, false));
+  }
+
+  @Test
+  void concurrentTopicsShareTheLastAvailableSlot(@Autowired TopicController topics) throws Exception {
+    String title = UUID.randomUUID().toString();
+    var input = new TopicController.Input(title, "", "", 0, 0, 0, 0, false);
+    try {
+      for (int n = topics.all().size(); n < 49; n++) topics.create(input);
+      var start = new java.util.concurrent.CyclicBarrier(4);
+      try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+        var tasks = java.util.stream.IntStream.range(0, 4).mapToObj(i -> pool.submit(() -> {
+          start.await(5, java.util.concurrent.TimeUnit.SECONDS);
+          try {
+            topics.create(input);
+            return 1;
+          } catch (org.springframework.web.server.ResponseStatusException rejected) {
+            assertEquals(400, rejected.getStatusCode().value());
+            return 0;
+          }
+        })).toList();
+        int accepted = 0;
+        for (var task : tasks) accepted += task.get(10, java.util.concurrent.TimeUnit.SECONDS);
+        assertEquals(1, accepted);
+      }
+      assertEquals(50, jdbc.queryForObject("SELECT COUNT(*) FROM catalog_topics", Integer.class));
+    } finally {
+      jdbc.update("DELETE FROM catalog_topics WHERE title=?", title);
+    }
   }
 
   @Test
@@ -697,11 +1401,11 @@ class ApiIntegrationTest {
     String second = observation.record(user, "balanced", 3, picks, version, control);
     String third = observation.record(user, "balanced", 3, picks, version, treatment);
     observation.record(user, "balanced", 3, picks, version, new Experiment("second", "control", 100));
-    observation.event(user, legacy, 1, "exposure");
-    observation.event(user, first, 1, "exposure");
-    observation.event(user, second, 1, "click");
-    observation.event(user, second, 2, "exposure");
-    observation.event(user, third, 2, "exposure");
+    observation.event(version, legacy, 1, "exposure");
+    observation.event(version, first, 1, "exposure");
+    observation.event(version, second, 1, "click");
+    observation.event(version, second, 2, "exposure");
+    observation.event(version, third, 2, "exposure");
     assertEquals(0, jdbc.queryForObject(
         "SELECT COUNT(long_tail) FROM recommendation_observations WHERE run_id=?", Integer.class, legacy));
     assertEquals(List.of(1L, 3L), jdbc.queryForList(
@@ -737,9 +1441,9 @@ class ApiIntegrationTest {
     assertEquals(0, unseen.get("tailExposed").asInt());
     assertTrue(unseen.get("tailShare").isNull());
 
-    observation.setting(user, false);
+    observation.setting(version, false);
     assertNull(observation.record(user, "balanced", 3, picks, version, control));
-    observation.clear(user);
+    observation.clear(version);
     assertTrue(observation.metrics(7).stream().noneMatch(m -> version.equals(m.version())));
   }
 
@@ -801,6 +1505,176 @@ class ApiIntegrationTest {
     return run;
   }
 
+  @Test
+  void exposureBatchValidatesAllCardsAndKeepsPerMovieOrder() throws Exception {
+    var path = "/me/recommendation-exposures";
+    String name = newAccount("USER");
+    long user = accounts.findByUsername(name).id();
+    String first = observationRun(user, name, 1, 2);
+    String run = observationRun(user, name, 1, 2, 3, 4);
+    var batch = Map.of("requestId", run, "movieIds", List.of(1, 2, 2, 3));
+    status(401, send("POST", path, batch, true));
+    login(newAccount("USER"));
+    status(404, send("POST", path, batch, true));
+    login(name);
+    status(403, send("POST", path, batch, false));
+    for (var ids : List.of(List.of(), List.of(0), Arrays.asList(1, null), Collections.nCopies(13, 1)))
+      status(400, send("POST", path, Map.of("requestId", run, "movieIds", ids), true));
+    status(404, send("POST", path, Map.of("requestId", run, "movieIds", List.of(1, 5)), true));
+    assertEquals(0, jdbc.queryForObject(
+        "SELECT COUNT(exposed_at) FROM recommendation_observations WHERE run_id=?", Integer.class, run));
+
+    observation.event(name, first, 1, "exposure");
+    observation.event(name, run, 2, "click");
+    status(200, send("POST", path, batch, true));
+    String orders = "SELECT exposure_order FROM recommendation_observations WHERE run_id=? ORDER BY movie_id";
+    assertEquals(List.of(2L, 1L, 1L, 0L), jdbc.queryForList(orders, Long.class, run));
+    observation.expose(name, first, List.of(1L, 2L));
+    status(200, send("POST", path, batch, true));
+    assertEquals(List.of(2L, 1L, 1L, 0L), jdbc.queryForList(orders, Long.class, run));
+    assertEquals(List.of(1L, 2L), jdbc.queryForList(orders, Long.class, first));
+    assertEquals(List.of(2L), jdbc.queryForList(
+        "SELECT movie_id FROM recommendation_observations WHERE run_id=? AND clicked_at IS NOT NULL",
+        Long.class, run));
+    observation.setting(name, false);
+    status(200, send("POST", path, Map.of("requestId", run, "movieIds", List.of(4)), true));
+    assertEquals(List.of(2L, 1L, 1L, 0L), jdbc.queryForList(orders, Long.class, run));
+    observation.clear(name);
+    observation.setting(name, true);
+    status(404, send("POST", path, batch, true));
+  }
+
+  @Test
+  void exposureLookupIsScopedToTheOwnerAndClearedWithHistory() {
+    String ownerName = newAccount("USER");
+    long owner = accounts.findByUsername(ownerName).id();
+    String otherName = newAccount("USER");
+    long other = accounts.findByUsername(otherName).id();
+    String foreign = observationRun(other, "foreign", 1, 2, 3);
+    observation.expose(otherName, foreign, List.of(1L, 2L, 3L));
+    String first = observationRun(owner, "first", 1, 2, 3);
+    observation.event(ownerName, first, 1, "click");
+    observation.dismiss(owner, first, 2);
+    observation.event(ownerName, first, 3, "exposure");
+    String second = observationRun(owner, "second", 1, 2, 3);
+    observation.expose(ownerName, second, List.of(1L, 2L, 3L));
+    String orders = "SELECT exposure_order FROM recommendation_observations"
+        + " WHERE exposure_user_id=? ORDER BY exposure_order";
+    assertEquals(List.of(1L, 1L, 1L, 2L, 2L, 2L), jdbc.queryForList(orders, Long.class, owner));
+    observation.clear(ownerName);
+    assertTrue(jdbc.queryForList(orders, Long.class, owner).isEmpty());
+    assertEquals(List.of(1L, 1L, 1L), jdbc.queryForList(orders, Long.class, other));
+    observation.expose(ownerName, observationRun(owner, "after-clear", 1), List.of(1L));
+    assertEquals(List.of(1L), jdbc.queryForList(orders, Long.class, owner));
+  }
+
+  @Test
+  void retentionUsesSubsecondTimeBeforeComparingIds() {
+    long owner = accounts.findByUsername(newAccount("USER")).id();
+    var base = java.time.Instant.now().minusSeconds(60).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+    var early = java.sql.Timestamp.from(base.plusMillis(100));
+    var late = java.sql.Timestamp.from(base.plusMillis(101));
+    // With second-only timestamps the older ID sorts last and a newer request is lost.
+    String older = "zz-" + owner;
+    jdbc.batchUpdate(
+        "INSERT INTO recommendation_runs(id,user_id,algorithm_version,mode,segment,created_at)"
+            + " VALUES(?,?,'test','balanced','new',?)",
+        java.util.stream.IntStream.range(0, 200)
+            .mapToObj(i -> new Object[] {i == 0 ? older : "aa-" + owner + "-" + i,
+                owner, i == 0 ? early : late}).toList());
+    observation.record(owner, "balanced", 0, List.of(snapshotPick(1, 100)));
+    assertEquals(0, jdbc.queryForObject(
+        "SELECT COUNT(*) FROM recommendation_runs WHERE id=?", Integer.class, older));
+    assertEquals(200, jdbc.queryForObject(
+        "SELECT COUNT(*) FROM recommendation_runs WHERE user_id=?", Integer.class, owner));
+  }
+
+  @Test
+  void simultaneousBatchesAndClicksAllocateOneOrderPerCard() throws Exception {
+    String name = newAccount("USER");
+    long user = accounts.findByUsername(name).id();
+    String first = observationRun(user, "first", 1, 2);
+    String second = observationRun(user, "second", 1, 2);
+    var start = new java.util.concurrent.CountDownLatch(1);
+    try (var pool = java.util.concurrent.Executors.newFixedThreadPool(4)) {
+      var tasks = new ArrayList<java.util.concurrent.Future<?>>();
+      for (String run : List.of(first, second, first, second)) {
+        tasks.add(pool.submit(() -> {
+          start.await();
+          observation.expose(name, run, List.of(1L, 2L));
+          return null;
+        }));
+        tasks.add(pool.submit(() -> {
+          start.await();
+          observation.event(name, run, 1, "click");
+          return null;
+        }));
+      }
+      start.countDown();
+      for (var task : tasks) task.get(15, java.util.concurrent.TimeUnit.SECONDS);
+    }
+    for (long movie : List.of(1L, 2L))
+      assertEquals(List.of(1L, 2L), jdbc.queryForList(
+          "SELECT exposure_order FROM recommendation_observations WHERE run_id IN (?,?)"
+              + " AND movie_id=? AND exposed_at IS NOT NULL ORDER BY exposure_order",
+          Long.class, first, second, movie));
+    assertEquals(2, jdbc.queryForObject(
+        "SELECT COUNT(clicked_at) FROM recommendation_observations WHERE run_id IN (?,?)",
+        Integer.class, first, second));
+  }
+
+  @Test
+  void retentionTrimsOverflowAndExpiresCardsAtomically() {
+    String ownerName = newAccount("USER");
+    long owner = accounts.findByUsername(ownerName).id();
+    long other = accounts.findByUsername(newAccount("USER")).id();
+    var expired = observationRun(owner, "expired", 1);
+    var untouched = observationRun(other, "other", 1);
+    jdbc.update("UPDATE recommendation_runs SET created_at=? WHERE id=?",
+        java.sql.Timestamp.from(java.time.Instant.now().minus(java.time.Duration.ofDays(91))), expired);
+    var picks = List.of(snapshotPick(1, 100));
+    observation.setting(ownerName, false);
+    assertNull(observation.record(owner, "balanced", 0, picks));
+    String retained = "SELECT COUNT(*) FROM recommendation_observations WHERE run_id=?";
+    assertEquals(1, jdbc.queryForObject(retained, Integer.class, expired));
+    observation.setting(ownerName, true);
+    // The cleanup and run insert must roll back if the card insert fails.
+    assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+        () -> observation.record(owner, "balanced", 0, List.of(picks.getFirst(), picks.getFirst())));
+    assertEquals(1, jdbc.queryForObject(retained, Integer.class, expired));
+    String earlier = observation.record(owner, "balanced", 0, picks);
+    assertEquals(0, jdbc.queryForObject(retained, Integer.class, expired));
+    // Anchor the fixture to the timestamp actually stored by the database, not the JVM clock.
+    var stored = jdbc.queryForObject("SELECT created_at FROM recommendation_runs WHERE id=?",
+        java.sql.Timestamp.class, earlier);
+    var time = java.sql.Timestamp.from(stored.toInstant().plusSeconds(60));
+    jdbc.batchUpdate(
+        "INSERT INTO recommendation_runs(id,user_id,algorithm_version,mode,segment,created_at)"
+            + " VALUES(?,?,'test','balanced','new',?)",
+        java.util.stream.IntStream.range(0, 205)
+            .mapToObj(i -> new Object[] {"run-" + owner + "-" + (1000 + i), owner, time}).toList());
+    var newest = observation.record(owner, "balanced", 0, picks);
+    var remaining = jdbc.queryForList(
+        "SELECT id FROM recommendation_runs WHERE user_id=? AND id<>? ORDER BY id",
+        String.class, owner, newest);
+    assertEquals(199, remaining.size());
+    assertEquals("run-" + owner + "-1006", remaining.getFirst());
+    assertEquals(0, jdbc.queryForObject(retained, Integer.class, earlier));
+    assertEquals(1, jdbc.queryForObject(retained, Integer.class, newest));
+    assertEquals(1, jdbc.queryForObject(retained, Integer.class, untouched));
+
+    // At exactly 200 with equal timestamps, evict only the lowest existing ID.
+    jdbc.update("UPDATE recommendation_runs SET created_at=? WHERE id=?", time, newest);
+    String oldest = jdbc.queryForObject(
+        "SELECT id FROM recommendation_runs WHERE user_id=? ORDER BY id LIMIT 1", String.class, owner);
+    String next = observation.record(owner, "balanced", 0, picks);
+    assertEquals(0, jdbc.queryForObject(
+        "SELECT COUNT(*) FROM recommendation_runs WHERE id=?", Integer.class, oldest));
+    assertEquals(200, jdbc.queryForObject(
+        "SELECT COUNT(*) FROM recommendation_runs WHERE user_id=?", Integer.class, owner));
+    assertEquals(1, jdbc.queryForObject(retained, Integer.class, next));
+  }
+
   private JsonNode metricGroup(String version) throws Exception {
     var response = send("GET", "/admin/recommendation-metrics", null, false);
     status(200, response);
@@ -841,9 +1715,9 @@ class ApiIntegrationTest {
     runs.sort(Comparator.reverseOrder());
     for (long movie = 1; movie <= 3; movie++) {
       var order = movie == 2 ? runs.reversed() : runs;
-      for (var run : order) observation.event(user, run, movie, "exposure");
+      for (var run : order) observation.event(owner, run, movie, "exposure");
       // A later click on the earlier card must not change its first-view order.
-      observation.event(user, order.getFirst(), movie, "click");
+      observation.event(owner, order.getFirst(), movie, "click");
     }
     jdbc.update("UPDATE recommendation_observations SET exposed_at=CURRENT_TIMESTAMP"
         + " WHERE run_id IN (?,?)", runs.getFirst(), runs.getLast());
@@ -898,6 +1772,32 @@ class ApiIntegrationTest {
   }
 
   @Test
+  void scheduledPruneDrainsMultipleBatchesAndKeepsFreshCards() {
+    long user = accounts.findId(newAccount("USER"));
+    String recent = observationRun(user, "fresh", 1);
+    var old = java.sql.Timestamp.from(java.time.Instant.now().minus(java.time.Duration.ofDays(91)));
+    var ids = java.util.stream.IntStream.range(0, 205)
+        .mapToObj(i -> UUID.randomUUID().toString()).toList();
+    jdbc.batchUpdate(
+        "INSERT INTO recommendation_runs(id,user_id,algorithm_version,mode,segment,created_at)"
+            + " VALUES(?,?,'expired','balanced','new',?)",
+        ids.stream().map(id -> new Object[] {id, user, old}).toList());
+    jdbc.batchUpdate(
+        "INSERT INTO recommendation_observations(run_id,movie_id,position) VALUES(?,1,1)",
+        ids.stream().map(id -> new Object[] {id}).toList());
+    retention.prune();
+    retention.prune();
+    assertEquals(List.of(recent), jdbc.queryForList(
+        "SELECT id FROM recommendation_runs WHERE user_id=?", String.class, user));
+    assertEquals(1, jdbc.queryForObject(
+        "SELECT COUNT(*) FROM recommendation_observations WHERE run_id=?", Integer.class, recent));
+    assertEquals(0, jdbc.queryForObject(
+        "SELECT COUNT(*) FROM recommendation_observations WHERE run_id IN ("
+            + String.join(",", Collections.nCopies(ids.size(), "?")) + ")",
+        Integer.class, ids.toArray()));
+  }
+
+  @Test
   void observationAttributionExpiresAndRetentionRemovesOldRuns() throws Exception {
     String owner = newAccount("USER");
     login(owner);
@@ -917,7 +1817,7 @@ class ApiIntegrationTest {
         "UPDATE recommendation_runs SET created_at=? WHERE id=?",
         java.sql.Timestamp.from(java.time.Instant.now().minus(java.time.Duration.ofDays(91))),
         run);
-    observation.prune();
+    retention.prune();
     assertEquals(
         0,
         jdbc.queryForObject(

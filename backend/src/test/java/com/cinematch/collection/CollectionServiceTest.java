@@ -25,15 +25,16 @@ class CollectionServiceTest {
   @Autowired JdbcTemplate jdbc;
   long user;
   String id;
+  String username;
 
   @BeforeEach
   void createShelf() {
-    String username = UUID.randomUUID().toString();
+    username = UUID.randomUUID().toString();
     jdbc.update(
         "INSERT INTO users(username,display_name,password_hash) VALUES(?,'影迷','fixture')",
         username);
     user = jdbc.queryForObject("SELECT id FROM users WHERE username=?", Long.class, username);
-    id = service.create(user, "测试片单", "").id();
+    id = service.create(username, "测试片单", "", List.of()).id();
   }
 
   private List<Long> ordered() {
@@ -60,13 +61,49 @@ class CollectionServiceTest {
   }
 
   @Test
+  void choicesSkipContentsAndRetryingASavedNoteDoesNotTouchTheShelf() {
+    service.add(user, id, List.of(1L));
+    service.note(user, id, 1L, "记录", "");
+    resetStats();
+    service.choices(username);
+    assertEquals(new Work(1, 1), work("SELECT %"));
+    assertEquals(0, work("SELECT %COLLECTION_MOVIES%").calls());
+    service.note(user, id, 1L, "记录", "");
+    assertEquals(0, work("UPDATE %").calls());
+  }
+
+  @Test
+  void pageReadsOnlyOneResultSetAndExportReadsMetadataOnce() {
+    service.add(user, id, List.of(3L, 1L, 2L));
+    service.create(username, "另一张片单", "", List.of());
+    resetStats();
+    var result = service.page(username, id, 1, 2);
+    assertEquals(id, result.collection().id());
+    assertEquals(3, result.total());
+    assertEquals(List.of(3L, 1L), result.items().stream().map(i -> i.movie().id()).toList());
+    assertEquals(new Work(1, 2), work("SELECT %"));
+
+    resetStats();
+    var overflow = service.page(username, id, 10000, 24);
+    assertEquals(result.collection(), overflow.collection());
+    assertTrue(overflow.items().isEmpty());
+    assertEquals(new Work(1, 1), work("SELECT %"));
+
+    resetStats();
+    var export = service.export(username, id);
+    assertEquals(result.collection(), export.collection());
+    assertEquals(3, export.items().size());
+    assertEquals(new Work(2, 4), work("SELECT %"));
+  }
+
+  @Test
   void batchPreservesOrderRejectsMissingMoviesAndRespectsOwnership() {
     service.add(user, id, List.of(4L, 2L, 4L));
-    service.note(user, id, 2L, "保留备注");
+    service.note(user, id, 2L, "保留备注", "");
     service.add(user, id, List.of(2L, 3L, 1L, 3L));
     service.add(user, id, List.of(1L, 2L));
     assertEquals(List.of(4L, 2L, 3L, 1L), ordered());
-    assertEquals("保留备注", service.export(user, id).items().get(1).note());
+    assertEquals("保留备注", service.export(username, id).items().get(1).note());
     var invalid =
         assertThrows(
             ResponseStatusException.class,

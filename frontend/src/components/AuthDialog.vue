@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref, watch, nextTick } from "vue";
 import { api } from "../api";
-import { authOpen, loadSession, notify, sessionError } from "../state";
+import { authOpen, loadSession, login, sessionError } from "../stores/session";
+import { notify } from "../stores/ui";
 import Icon from "./Icon.vue";
 const dialog = ref<HTMLDialogElement>();
 const mode = ref<"login" | "register">("login");
@@ -15,7 +16,10 @@ watch(authOpen, async (open) => {
   if (open) {
     error.value = "";
     dialog.value?.showModal();
-  } else dialog.value?.close();
+  } else {
+    username.value = password.value = displayName.value = "";
+    dialog.value?.close();
+  }
 });
 watch(mode, () => {
   error.value = "";
@@ -25,8 +29,9 @@ async function submit() {
   error.value = "";
   try {
     await loadSession();
+    if (!authOpen.value) return;
     if (sessionError.value) throw new Error(sessionError.value);
-    if (mode.value === "register")
+    if (mode.value === "register") {
       await api("/auth/register", {
         method: "POST",
         body: JSON.stringify({
@@ -35,17 +40,12 @@ async function submit() {
           displayName: displayName.value.trim(),
         }),
       });
-    await api("/auth/login", {
-      method: "POST",
-      body: new URLSearchParams({
-        username: username.value.trim().toLowerCase(),
-        password: password.value,
-      }),
-    });
-    await loadSession();
+      if (!authOpen.value) return;
+    }
+    await login(username.value, password.value);
+    if (!authOpen.value) return;
     if (sessionError.value) throw new Error(sessionError.value);
     authOpen.value = false;
-    password.value = "";
     notify("欢迎回来，下一部好电影正在等你");
   } catch (e) {
     error.value = (e as Error).message;

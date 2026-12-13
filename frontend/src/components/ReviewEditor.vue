@@ -1,48 +1,36 @@
 <script setup lang="ts">
 import { ref, watch, nextTick } from "vue";
-import { api } from "../api";
-import { loadLibrary, notify, user } from "../state";
-import type { Movie, Review } from "../types";
+import { useReviewDraft } from "../composables/reviewDraft";
+import ReviewConflict from "./ReviewConflict.vue";
+import { notify, user } from "../state";
+import type { Movie } from "../types";
 import Icon from "./Icon.vue";
 const props = defineProps<{ movie: Movie | null }>();
 const emit = defineEmits<{ close: [] }>();
 const dialog = ref<HTMLDialogElement>(),
-  stars = ref(0),
-  body = ref(""),
-  busy = ref(false),
-  error = ref(""),
-  deleting = ref(false),
-  hasReview = ref(false),
-  loadFailed = ref(false);
+  deleting = ref(false);
+const {
+  stars,
+  body,
+  ready,
+  reading,
+  readError,
+  busy,
+  error,
+  latest,
+  resolve,
+  hasReview,
+  read,
+  save: persist,
+} = useReviewDraft(() => props.movie?.id);
 watch(
   () => props.movie,
-  async (movie, _, onCleanup) => {
-    const request = new AbortController();
-    onCleanup(() => request.abort());
-    await nextTick();
-    if (request.signal.aborted) return;
-    if (!movie) {
-      dialog.value?.close();
-      return;
-    }
-    error.value = "";
-    loadFailed.value = false;
-    let review: Review | undefined;
-    try {
-      review = await api<Review>(`/me/reviews/${movie.id}`, {
-        signal: request.signal,
-      });
-    } catch (e) {
-      if ((e as Error).name === "AbortError") return;
-      loadFailed.value = true;
-      error.value = (e as Error).message;
-    }
-    if (request.signal.aborted || !user.value) return;
-    hasReview.value = !!review?.stars;
-    stars.value = review?.stars || 0;
-    body.value = review?.body || "";
+  async (movie) => {
     deleting.value = false;
-    dialog.value?.showModal();
+    await nextTick();
+    if (movie !== props.movie) return;
+    if (!movie) dialog.value?.close();
+    else if (!dialog.value?.open) dialog.value?.showModal();
   },
   { immediate: true },
 );
@@ -50,24 +38,10 @@ watch(user, (current, previous) => {
   if (current?.id !== previous?.id) emit("close");
 });
 async function save(remove = false) {
-  if (!props.movie || busy.value || loadFailed.value) return;
-  busy.value = true;
-  error.value = "";
-  try {
-    await api(`/me/reviews/${props.movie.id}`, {
-      method: remove ? "DELETE" : "PUT",
-      ...(!remove
-        ? { body: JSON.stringify({ stars: stars.value, body: body.value }) }
-        : {}),
-    });
-    await loadLibrary();
-    notify(remove ? "评分和短评已删除，看过状态保留" : "观影记录已保存");
-    emit("close");
-  } catch (e) {
-    error.value = (e as Error).message;
-  } finally {
-    busy.value = false;
-  }
+  deleting.value = false;
+  if (!(await persist(remove))) return;
+  notify(remove ? "评分和短评已删除，片单状态保留" : "观影记录已保存");
+  emit("close");
 }
 </script>
 <template>
@@ -99,7 +73,7 @@ async function save(remove = false) {
             :class="{ filled: n <= stars }"
             :aria-label="`${n} 星`"
             :aria-pressed="stars === n"
-            :disabled="busy || loadFailed"
+            :disabled="busy || !ready"
             @click="stars = n"
           >
             <Icon name="Star" :size="28" />
@@ -111,16 +85,25 @@ async function save(remove = false) {
             rows="4"
             maxlength="2000"
             placeholder="留住电影带来的感受，短评选填"
-            :disabled="busy || loadFailed"
+            :disabled="busy || !ready"
           />
         </label>
         <span class="muted small">{{ body.length }} / 2000</span>
-        <p v-if="error" class="form-error" role="alert">{{ error }}</p>
-        <div class="editor-actions">
+        <p v-if="reading" role="status">正在读取评分和短评…</p>
+        <p v-else-if="error || readError" class="form-error" role="alert">
+          {{ readError || error }}
           <button
-            class="button primary"
-            :disabled="busy || !stars || loadFailed"
+            v-if="readError"
+            type="button"
+            class="text-link"
+            @click="read()"
           >
+            重试读取短评
+          </button>
+        </p>
+        <ReviewConflict v-if="latest" :latest="latest" @resolve="resolve" />
+        <div class="editor-actions">
+          <button class="button primary" :disabled="busy || !ready || !stars">
             {{ busy ? "保存中…" : "保存评分" }}</button
           ><button
             type="button"
@@ -132,9 +115,9 @@ async function save(remove = false) {
           </button>
         </div>
       </form>
-      <div v-if="hasReview" class="review-delete">
+      <div v-if="hasReview && ready" class="review-delete">
         <template v-if="deleting"
-          ><p>删除这条评分和短评？电影仍保留在看过片单中。</p>
+          ><p>删除这条评分和短评？电影的片单状态不变。</p>
           <button
             class="text-link danger-text"
             :disabled="busy"

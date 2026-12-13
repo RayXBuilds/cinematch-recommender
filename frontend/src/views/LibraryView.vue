@@ -6,11 +6,14 @@ import {
   authOpen,
   library,
   libraryError,
+  libraryLoading,
   libraryRevision,
+  libraryUnavailable,
   movieStatus,
   sessionError,
   loadSession,
-  loadLibrary,
+  batchStatus,
+  restoreStatus,
   notify,
 } from "../state";
 import { api } from "../api";
@@ -25,14 +28,16 @@ const tab = ref("ALL"),
   selected = ref<number[]>([]),
   busy = ref(false),
   loading = ref(false),
+  readError = ref(""),
   error = ref(""),
   page = ref(1),
   editing = ref<Movie | null>(null),
   collectionMovies = ref<number[]>([]);
 const result = ref<LibraryPage>({ items: [], total: 0, page: 1, size: 24 });
-const undo = ref<
-  { movieId: number; status: Entry["status"] | undefined }[] | null
->(null);
+const undo = ref<{
+  entries: { movieId: number; status: Entry["status"] | null }[];
+  expectedStatus: Entry["status"] | "REMOVE";
+} | null>(null);
 const watching = computed(
   () => library.entries.filter((e) => e.status === "WATCHLIST").length,
 );
@@ -64,12 +69,13 @@ async function load() {
   controller?.abort();
   const request = new AbortController();
   controller = request;
-  if (!user.value) {
-    result.value = { items: [], total: 0, page: 1, size: 24 };
+  if (!user.value || libraryUnavailable.value) {
+    loading.value = false;
+    if (!user.value) result.value = { items: [], total: 0, page: 1, size: 24 };
     return;
   }
   loading.value = true;
-  error.value = "";
+  error.value = readError.value = "";
   try {
     const data = await api<LibraryPage>(
       `/me/library/page?${new URLSearchParams({ tab: tab.value, q: query.value, sort: sort.value, page: String(page.value), size: "24" })}`,
@@ -81,11 +87,15 @@ async function load() {
     }
   } catch (e) {
     if (!request.signal.aborted && (e as Error).name !== "AbortError")
-      error.value = (e as Error).message;
+      readError.value = (e as Error).message;
   } finally {
     if (!request.signal.aborted) loading.value = false;
   }
 }
+// A fresh server snapshot can invalidate the statuses captured for undo.
+watch(libraryLoading, (loading) => {
+  if (loading) undo.value = null;
+});
 watch(search, () => {
   clearTimeout(timer);
   timer = setTimeout(() => {
@@ -94,20 +104,33 @@ watch(search, () => {
 });
 watch([tab, query, sort], () => {
   selected.value = [];
-  if (page.value !== 1) page.value = 1;
-  else void load();
+  page.value = 1;
 });
-watch([page, libraryRevision], () => void load(), { immediate: true });
 watch(
   () => user.value?.id,
   () => {
     controller?.abort();
+    error.value = readError.value = "";
+    page.value = 1;
     result.value = { items: [], total: 0, page: 1, size: 24 };
     selected.value = [];
     undo.value = null;
     editing.value = null;
     collectionMovies.value = [];
   },
+);
+watch(
+  [
+    page,
+    tab,
+    query,
+    sort,
+    libraryRevision,
+    libraryUnavailable,
+    () => user.value?.id,
+  ],
+  () => void load(),
+  { immediate: true },
 );
 onBeforeUnmount(() => {
   controller?.abort();
@@ -135,17 +158,14 @@ async function change(
   const owner = user.value?.id;
   const previous = ids.map((movieId) => ({
     movieId,
-    status: movieStatus(movieId),
+    status: movieStatus(movieId) ?? null,
   }));
   try {
-    await api("/me/library/batch", {
-      method: "PUT",
-      body: JSON.stringify({ movieIds: ids, action }),
-    });
+    const current = await batchStatus(ids, action);
     if (owner !== user.value?.id) return;
-    undo.value = previous;
+    undo.value = current ? { entries: previous, expectedStatus: action } : null;
     selected.value = [];
-    await loadLibrary();
+    if (!current) return;
     notify(
       action === "REMOVE"
         ? "已移出片单，评分与短评仍保留"
@@ -162,21 +182,18 @@ async function restore() {
   if (!undo.value || busy.value) return;
   busy.value = true;
   error.value = "";
+  const account = user.value;
   try {
-    await api("/me/library/restore", {
-      method: "PUT",
-      body: JSON.stringify({
-        entries: undo.value.map((entry) => ({
-          ...entry,
-          status: entry.status || null,
-        })),
-      }),
-    });
+    const current = await restoreStatus(
+      undo.value.entries,
+      undo.value.expectedStatus,
+    );
+    if (account !== user.value) return;
     undo.value = null;
-    await loadLibrary();
-    notify("已撤销上一次片单操作");
+    if (current) notify("已撤销上一次片单操作");
   } catch (e) {
-    if ((e as Error).name !== "AbortError") error.value = (e as Error).message;
+    if (account === user.value && (e as Error).name !== "AbortError")
+      notify((e as Error).message);
   } finally {
     busy.value = false;
   }
@@ -272,7 +289,10 @@ async function restore() {
         </button>
       </div>
       <p v-if="error" class="form-error" role="alert">{{ error }}</p>
-      <div v-if="movies.length" class="shelf-batch">
+      <div
+        v-if="!loading && !libraryLoading && !readError && movies.length"
+        class="shelf-batch"
+      >
         <label
           ><input
             type="checkbox"
@@ -298,12 +318,16 @@ async function restore() {
         </div>
       </div>
       <div
-        v-if="loading && !movies.length"
+        v-if="loading || libraryLoading"
         class="empty-state"
         aria-busy="true"
       >
         正在读取片单…
       </div>
+      <p v-else-if="readError" class="form-error" role="alert">
+        {{ readError }}
+        <button class="text-link" @click="load">重试加载当前页</button>
+      </p>
       <div v-else-if="!movies.length" class="empty-state">
         <Icon name="Film" :size="36" />
         <h2>{{ search ? "没有找到这部电影" : "这里还在等待一个好故事。" }}</h2>
@@ -402,7 +426,10 @@ async function restore() {
           </div>
         </article>
       </div>
-      <div v-if="pages > 1" class="pagination">
+      <div
+        v-if="!loading && !libraryLoading && !readError && pages > 1"
+        class="pagination"
+      >
         <span>第 {{ page }} / {{ pages }} 页</span>
         <div>
           <button

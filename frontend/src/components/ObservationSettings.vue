@@ -1,56 +1,78 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import { onUnmounted, ref } from "vue";
 import { api } from "../api";
-import { user, notify } from "../state";
-const enabled = ref(true),
-  busy = ref(false),
-  error = ref(""),
-  confirming = ref(false);
-watch(
-  () => user.value?.id,
-  async () => {
-    confirming.value = false;
-    error.value = "";
-    if (!user.value) return;
-    try {
-      enabled.value = (
-        await api<{ enabled: boolean }>("/me/recommendation-settings")
-      ).enabled;
-    } catch (e) {
-      if ((e as Error).name !== "AbortError")
-        error.value = (e as Error).message;
-    }
-  },
-  { immediate: true },
-);
-async function save() {
+import { notify } from "../state";
+
+const props = defineProps<{ initialEnabled: boolean | undefined }>();
+// Keyed by the parent account. A late profile save must not undo a more recent toggle.
+const enabled = ref<boolean | undefined>(props.initialEnabled);
+const busy = ref(false);
+const error = ref("");
+const confirming = ref(false);
+const controller = new AbortController();
+const { signal } = controller;
+onUnmounted(() => controller.abort());
+
+async function readSetting() {
   busy.value = true;
   error.value = "";
   try {
-    enabled.value = (
-      await api<{ enabled: boolean }>("/me/recommendation-settings", {
+    const data = await api<{ enabled: boolean }>(
+      "/me/recommendation-settings",
+      { signal },
+    );
+    enabled.value = data.enabled;
+  } catch (e) {
+    if (!signal.aborted) error.value = (e as Error).message;
+  } finally {
+    busy.value = false;
+  }
+}
+if (enabled.value === undefined) void readSetting();
+
+async function save(event: Event) {
+  if (busy.value || enabled.value === undefined) return;
+  busy.value = true;
+  error.value = "";
+  const requested = (event.target as HTMLInputElement).checked;
+  try {
+    const result = await api<{ enabled: boolean }>(
+      "/me/recommendation-settings",
+      {
         method: "PUT",
-        body: JSON.stringify({ enabled: !enabled.value }),
-      })
-    ).enabled;
+        signal,
+        body: JSON.stringify({ enabled: requested }),
+      },
+    );
+    enabled.value = result.enabled;
     notify(
       enabled.value ? "已开启推荐效果观察" : "已停止记录新的推荐曝光与互动",
     );
   } catch (e) {
-    error.value = (e as Error).message;
+    if (signal.aborted) return;
+    // A lost response may follow a committed write. Re-read instead of guessing.
+    enabled.value = undefined;
+    await readSetting();
+    if (
+      !signal.aborted &&
+      enabled.value !== undefined &&
+      enabled.value !== requested
+    )
+      error.value = (e as Error).message;
   } finally {
     busy.value = false;
   }
 }
 async function clear() {
+  if (busy.value || !confirming.value) return;
   busy.value = true;
   error.value = "";
   try {
-    await api("/me/recommendation-history", { method: "DELETE" });
+    await api("/me/recommendation-history", { method: "DELETE", signal });
     confirming.value = false;
     notify("推荐观察记录已清除，评分和片单保留");
   } catch (e) {
-    error.value = (e as Error).message;
+    if (!signal.aborted) error.value = (e as Error).message;
   } finally {
     busy.value = false;
   }
@@ -64,7 +86,7 @@ async function clear() {
       登录后，记录实际看到的推荐及后续点击、收藏与评分，用于按用户历史分组评估。最多保留最近
       200 次推荐，最长 90 天，不记录站外行为。
     </p>
-    <label class="observation-toggle"
+    <label v-if="enabled !== undefined" class="observation-toggle"
       ><input
         type="checkbox"
         :checked="enabled"
@@ -72,7 +94,17 @@ async function clear() {
         @change="save"
       />允许记录新的推荐曝光与互动</label
     >
-    <p v-if="error" class="form-error" role="alert">{{ error }}</p>
+    <p v-else-if="busy" role="status">正在核对观察设置…</p>
+    <p v-if="error" class="form-error" role="alert">
+      {{ error }}
+      <button
+        v-if="enabled === undefined"
+        class="text-link"
+        @click="readSetting"
+      >
+        重试读取设置
+      </button>
+    </p>
     <div v-if="confirming" class="editor-actions">
       <button class="text-link danger-text" :disabled="busy" @click="clear">
         确认清除观察记录</button

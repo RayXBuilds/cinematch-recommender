@@ -143,6 +143,13 @@
   line-height: 1.8;
   font-size: 13px;
 }
+.hidden-pages {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 12px;
+}
 .hidden-movie {
   display: flex;
   align-items: center;

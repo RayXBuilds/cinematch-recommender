@@ -20,7 +20,7 @@ public class AdminBootstrap {
           || password.length() < 12
           || password.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 72)
         throw new IllegalArgumentException("管理员账号需为 3–32 位小写字母、数字或下划线；密码需至少 12 个字符且不超过 72 字节");
-      if (accounts.findByUsername(username) == null)
+      if (accounts.findId(username) == null)
         accounts.insert(username, "策展人", encoder.encode(password), "ADMIN");
     };
   }

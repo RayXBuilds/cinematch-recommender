@@ -150,26 +150,15 @@ public final class ApiPerformance implements WebMvcConfigurer, HandlerIntercepto
   }
 
   private final class Histogram {
-    private static final long[] LIMITS =
-        {1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 30000, 60000};
-    private final long[] counts = new long[LIMITS.length];
+    private final LatencyHistogram latency = new LatencyHistogram();
     private final RequestWindow window = new RequestWindow();
     private State lastCheck = State.LOW_SAMPLE; // Accessed only by the fixed-delay scheduler.
-    private long requests, failures, maxNanos;
-    private double totalNanos;
+    private long failures;
 
     synchronized void add(long nanos, boolean failed, boolean serverError) {
       window.add(clock.getAsLong(), serverError, nanos >= thresholds.slowMs() * 1_000_000L);
-      requests++;
+      latency.add(nanos);
       if (failed) failures++;
-      totalNanos += nanos;
-      maxNanos = Math.max(nanos, maxNanos);
-      for (int i = 0; i < LIMITS.length; i++) {
-        if (nanos <= LIMITS[i] * 1_000_000L) {
-          counts[i]++;
-          break;
-        }
-      }
     }
 
     synchronized Signal recent(Route route) {
@@ -177,24 +166,9 @@ public final class ApiPerformance implements WebMvcConfigurer, HandlerIntercepto
     }
 
     synchronized Row snapshot(Route route) {
-      // Nearest rank ceil(0.95 * n). An overflow bucket uses the observed maximum.
-      long rank = requests - requests / 20;
-      long bound = maxNanos;
-      for (int i = 0; i < counts.length; i++) {
-        rank -= counts[i];
-        if (rank <= 0) {
-          bound = Math.min(bound, LIMITS[i] * 1_000_000L);
-          break;
-        }
-      }
-      return new Row(
-          route.method(),
-          route.path(),
-          requests,
-          failures,
-          Math.round(totalNanos / Math.max(1, requests) / 1000) / 1000.0,
-          Math.ceil(bound / 1000.0) / 1000.0,
-          Math.ceil(maxNanos / 1000.0) / 1000.0);
+      var timing = latency.snapshot();
+      return new Row(route.method(), route.path(), timing.count(), failures,
+          timing.avgMs(), timing.p95Ms(), timing.maxMs());
     }
   }
 }

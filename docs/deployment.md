@@ -6,6 +6,12 @@
 
 ## 1. 选择运行方式
 
+本次片单编辑和个人资料更新无需新增数据库迁移。前后端分开发布时，先更新所有后端实例，再发布前端。旧服务可能拒绝片单资料中的 `previousName` 和 `previousDescription`。旧客户端仍可保存，但不传原值时无法检测覆盖冲突。个人资料缺少 `recommendationTracking` 时，新前端会单独读取观察设置。
+
+短评和撤销保护也沿用现有表结构。反向代理需保留 `/api/me/reviews/{movieId}` 的响应头和请求头 `X-Review-Version`。新页面缺少读取版本时会暂停编辑并提示重试。片单撤销请求新增 `expectedStatus`。旧客户端省略版本或预期状态时仍按原接口写入，建议更新后刷新已打开的页面。
+
+个人资料保存新增可选的 `previous` 对象，包含原昵称、简介和逗号分隔的偏好类型。新页面需要等所有后端实例更新后再发布。旧页面省略该对象时仍会按提交的整份资料保存。此变更无需数据库迁移。
+
 | 方式 | 用途 | 页面地址 | 数据位置 | 验证情况 |
 |---|---|---|---|---|
 | Vite + Spring Boot | 修改前端、后端，查看开发效果 | `http://127.0.0.1:5173` | 默认 `backend/.data/` | 已本地验证 |
@@ -72,6 +78,8 @@ bash scripts/build.sh
 ```
 
 该脚本按锁文件安装前端依赖，执行 TypeScript 检查与生产构建，再运行 Maven `clean verify`，将页面打入 `backend/target/cinematch-2.0.0-SNAPSHOT.jar`。
+
+CI 用 `python3 scripts/check_web_bundle.py` 核对 JAR 中静态资源的名称、唯一性和内容。可在项目根目录执行同一命令。若手动增量打包后报告旧文件，运行 `bash scripts/build.sh` 重新完整构建并再检查一次。
 
 将构建结果复制为独立运行文件，再从 `backend/` 启动，以保持数据路径一致：
 
@@ -227,6 +235,8 @@ docker compose logs --tail=100 app
 
 构建会安装依赖、打包前端并运行后端验证，因此需要网络。等待 MySQL 健康检查通过、应用启动完成后，按第 4 节访问页面和 API。应用通过 Compose 内网连接 MySQL 8.4 的独立 `cinematch` 数据库，宿主机只暴露 `127.0.0.1:8080`。
 
+如应用反复执行相同 SQL，可在 `.env` 设置 `MYSQL_PREPARED_STATEMENTS=true`，再执行 `docker compose up -d app`。默认关闭。开启后 MySQL 驱动复用服务端预编译语句，每条连接最多缓存 64 项，SQL 长度限制为 2,048。多实例需按连接总数估算占用，结合 `SHOW GLOBAL STATUS LIKE 'Prepared_stmt_count'` 和 `SHOW VARIABLES LIKE 'max_prepared_stmt_count'` 检查数据库余量。共享账号的曝光写入仍受行锁限制。设回 `false` 并重建应用容器即可关闭缓存，不需调整数据库结构。
+
 停止使用 `docker compose down`；再次运行使用 `docker compose up -d`。普通 `down` 保留 `movie-data` 命名卷，`down -v` 会删除数据库卷，不能作为常规停止或升级命令。已有 MySQL 卷不会因修改 `.env` 自动修改数据库密码；需要先在数据库中执行账号密码变更并同步应用配置。
 
 默认镜像只有种子目录，`.data/` 和 `data/` 不进入镜像。仓库提供可选的 `compose.catalog.yml`：只读挂载已提交的 JSON 和海报，并显式启用启动导入。按上方设置好 `.env`、备份已有 MySQL 后，运行：
@@ -243,11 +253,15 @@ docker compose -f compose.yml -f compose.catalog.yml logs --tail=100 app
 
 已有独立 MySQL 服务也可直接供 JAR 使用：将 `DATABASE_URL` 设为 `jdbc:mysql://数据库主机:3306/cinematch?characterEncoding=utf8&connectionTimeZone=UTC`，配置用户名、密码，预先创建独立空库并授予应用用户迁移所需权限，再启动 JAR。不要使用旧项目 schema。H2 与 MySQL 之间目前没有一键数据迁移脚本，切换连接并不会搬迁已有账号、片单和评分。
 
+直接运行 JAR 时，Compose 的 `MYSQL_PREPARED_STATEMENTS` 开关不生效。如需同样的缓存策略，在 MySQL 的 `DATABASE_URL` 末尾追加 `&cachePrepStmts=true&useServerPrepStmts=true&prepStmtCacheSize=64&prepStmtCacheSqlLimit=2048`。H2 沿用原地址。
+
 对外服务需要 HTTPS 入口，将页面、`/api` 和 `/images` 一并转发到应用，并设置 `COOKIE_SECURE=true`。本机 HTTP 开启 Secure Cookie 会导致登录状态无法正常保持。
 
 默认登录会话保存在进程内存中，重启后需重新登录。在多个实例共用 MySQL 时，可为每个实例设置 `SESSION_JDBC_ENABLED=true`，沿用 `JSESSIONID`。所有实例应使用相同版本、数据库和 Cookie 配置。共享模式下，若浏览器还持有有效 Cookie，应用重启后会话仍可使用。H2 文件库仍只允许一个进程使用。
 
 切换会话模式时安排用户重新登录，避免不同模式的实例同时接收流量。停用共享模式不会自动清除旧记录，再次启用前应处理仍有效的旧会话。限制会话表读写权限，恢复备份时按[恢复指南](database-backups.md)处理会话。
+
+排查连接池拥塞时，在各实例的管理员「接口性能」页多次刷新，观察等待线程数和超时次数的增量。若获取连接变慢且连接占用或事务耗时也长，先核对数据库慢查询、锁等待和后台任务。容量测试可通过 Spring Boot 的 `SPRING_DATASOURCE_HIKARI_MAXIMUMPOOLSIZE` 调整单实例上限，给其他实例、运维和备份连接留出余量。JDBC 会话优化沿用已有自动提交设置，无需修改全局事务或数据库配置。
 
 ## 9. 备份、更新与回退
 
@@ -273,8 +287,23 @@ MySQL 归档包含会话表结构，跳过会话行。H2 是停机文件副本�
 - [V14](../backend/src/main/resources/db/migration/V14__recommendation_feedback_attribution.sql) 给推荐观察表增加隐藏时间和曝光序号，保留旧数据，不回填历史隐藏。升级前[备份数据库](database-backups.md)，全部实例升级后再训练 v2 模型。新版本读取 v1 模型时沿用原排序，不自动重训。使用 `--app.recommender.sparse-ranking=false` 可关闭少量评分修正。旧程序无法读取 v2 模型，降级前参照[模型维护说明](recommendation-models.md)。
 - [V15](../backend/src/main/resources/db/migration/V15__recommendation_experiment.sql) 为推荐请求增加可空的实验编号、分组，为观察明细增加可空的长尾标记。升级前备份，先让全部实例完成升级。`TAIL_EXPERIMENT` 默认为空。以相同的非空编号重启所有实例可开始一次[长尾对照实验](recommendation-tail-evaluation.md)，清空并重启可停止。该开关不控制模型训练。
 - 样本加权复用 V15 和 v2 模型。试验时设置 `CONFIDENCE_EXPERIMENT=confidence-01`，保留 `TAIL_EXPERIMENT` 为空及 `CONFIDENCE_RANKING=false`。若决定对所有符合条件的用户开启，清空实验编号后设置 `CONFIDENCE_RANKING=true`。两种实验同时开启或样本加权实验与全量开关同时开启会导致启动失败。所有实例保持相同配置。回退时清空两个实验编号，设置 `CONFIDENCE_RANKING=false` 并重启。详见[实验说明](recommendation-confidence-evaluation.md)。
+- MySQL 执行 [V16](../backend/src/main/resources/db/mysql/V16__recommendation_run_precision.sql)，将推荐请求的创建时间改为 `TIMESTAMP(6)`，已有整秒数据保持原值。H2 默认已有微秒精度，直接进入 V17。
+- [V17](../backend/src/main/resources/db/migration/V17__exposure_order_lookup.sql) 在两种数据库中为已曝光卡片回填账号编号，再建曝光序号索引。升级前备份并停止所有旧实例，避免旧版在回填后写入缺少账号编号的曝光。为改表、回填和建索引预留维护时间及磁盘空间。启动新版后核对迁移日志，再开放流量。可用下列只读查询检查异常记录数，正常为 0。
+
+```sql
+SELECT COUNT(*) FROM recommendation_observations o
+JOIN recommendation_runs r ON r.id = o.run_id
+WHERE (o.exposed_at IS NOT NULL AND (o.exposure_user_id IS NULL OR o.exposure_user_id <> r.user_id))
+   OR (o.exposed_at IS NULL AND o.exposure_user_id IS NOT NULL);
+```
+
+- [V18](../backend/src/main/resources/db/migration/V18__library_recent.sql) 给片单和评分分别增加按账号、更新时间、电影编号排序的索引，同时覆盖状态或星级。升级无需改写用户数据。大表建索引会占用磁盘和数据库资源，升级前备份，预留维护时间。索引需随片单与评分写入维护。
 
 实例默认每 5 秒检查一次 `catalog_revision`。可用 `--app.catalog.revision-poll-ms=5000` 调整间隔，单位为毫秒。通过管理接口保存后本机立即清缓存，其余实例在下一次成功检查后更新。直接执行电影表 SQL 不会自动递增版本。使用启动参数训练时，只在执行训练的实例上设置，完成后移除。详见 [训练操作指南](recommendation-models.md) 和 [双实例验证](verification.md#2026-12-13-推荐召回与跨实例协调)。
+
+前后端分开发版时，先让所有后端实例支持 `PUT /api/me/collections/{id}/details` 和 `PUT /api/me/collections/{id}/cover`，再发布前端。资料与封面分开保存，旧客户端仍可使用原有整体更新接口。两项接口无需新增迁移。
+
+片单选择器和隐藏列表分页还使用 `GET /api/me/collections/choices`、`POST /api/me/collections/with-movies` 和 `GET /api/me/feedback/page`。备注更新支持可选的 `previousNote`，成功时返回保存后的 `note`，原文冲突时返回 409。先升级全部后端实例，确认新接口可用后再切换前端。旧客户端仍可访问完整列表。上述变更不增加数据库版本。
 
 升级后核对三种排序和关键词结果。用测试账号依次保存想看和评分，重新打开详情与片单核对短评和看过状态。
 
@@ -322,6 +351,12 @@ npm --prefix frontend run test:e2e
 ```
 
 测试自动启动 18080 的 Vite 和 18081 的独立内存 H2 后端，结束后停止；不连接 `backend/.data/cinematch`。覆盖桌面与 390px 手机的筛选、注册、评分撤销、命名片单、曝光设置、会话过期与账号切换、管理员专题；报告在 `frontend/playwright-report/`。Linux CI 可用 `npx playwright install --with-deps chromium` 安装系统依赖。已有兼容 Chromium 时可以显式设置 `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`，默认使用 Playwright 安装的版本。
+
+要复现 CI 的并行模式，还需要空闲的 18083 端口和足够运行两个 JVM 的内存。桌面项目访问 Vite，手机项目直接访问 18083 上的打包应用。两者各用一个工作进程、独立 H2 数据库和临时训练目录。每次改动前端都要先重新打包，确保手机项目使用最新页面。
+
+```sh
+SESSION_JDBC_ENABLED=true CINEMATCH_E2E_SPLIT=true npm --prefix frontend run test:e2e
+```
 
 已安装并运行 Docker 的环境，用 Testcontainers 启动临时 MySQL 8.4：
 

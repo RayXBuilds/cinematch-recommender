@@ -16,6 +16,10 @@ export {
   libraryRevision,
   loadLibrary,
   movieStatus,
+  setMovieStatus,
+  batchStatus,
+  restoreStatus,
+  saveReview,
   toggleWatchlist,
 } from "./stores/library";
 export { toast, notify } from "./stores/ui";

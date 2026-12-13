@@ -1,6 +1,5 @@
 package com.cinematch.movie;
 
-import com.cinematch.auth.AccountMapper;
 import com.cinematch.catalog.MovieGenres;
 import com.cinematch.recommender.ModelPersonalizer;
 import java.security.Principal;
@@ -11,17 +10,10 @@ import org.springframework.web.server.ResponseStatusException;
 
 @RestController
 public class RecommendationController {
-  private final AccountMapper accounts;
   private final RecommendationApplicationService recommendations;
 
-  public RecommendationController(
-      AccountMapper accounts, RecommendationApplicationService recommendations) {
-    this.accounts = accounts;
+  public RecommendationController(RecommendationApplicationService recommendations) {
     this.recommendations = recommendations;
-  }
-
-  private Long userId(Principal principal) {
-    return principal == null ? null : accounts.findByUsername(principal.getName()).id();
   }
 
   public record Pick(
@@ -54,8 +46,7 @@ public class RecommendationController {
       @RequestParam(defaultValue = "0") int maxRuntime,
       @RequestParam(defaultValue = "") String exclude) {
     var options = options(mode, genres, maxRuntime, exclude);
-    Long user = userId(principal);
-    var batch = recommendations.page(user, options);
+    var batch = recommendations.page(principal == null ? null : principal.getName(), options);
     return new Page(picks(batch), describe(batch.status()));
   }
 
@@ -67,7 +58,7 @@ public class RecommendationController {
       @RequestParam(defaultValue = "0") int maxRuntime,
       @RequestParam(defaultValue = "") String exclude) {
     var options = options(mode, genres, maxRuntime, exclude);
-    return picks(recommendations.recommend(userId(principal), options));
+    return picks(recommendations.recommend(principal == null ? null : principal.getName(), options));
   }
 
   private RecommendationService.Options options(
@@ -113,7 +104,7 @@ public class RecommendationController {
 
   @GetMapping("/api/recommendations/status")
   public Status status(Principal principal) {
-    return describe(recommendations.status(userId(principal)));
+    return describe(recommendations.status(principal == null ? null : principal.getName()));
   }
 
   private Status describe(RecommendationApplicationService.Status status) {
@@ -136,7 +127,7 @@ public class RecommendationController {
 
   @GetMapping("/api/me/recommendations/starters")
   public List<Movie> starters(Principal principal) {
-    return recommendations.starters(userId(principal));
+    return recommendations.starters(principal.getName());
   }
 
   private ResponseStatusException bad(String message) {

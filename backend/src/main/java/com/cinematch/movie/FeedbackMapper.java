@@ -5,9 +5,6 @@ import org.apache.ibatis.annotations.*;
 
 @Mapper
 public interface FeedbackMapper {
-  @Select("SELECT movie_id FROM recommendation_feedback WHERE user_id=#{userId}")
-  List<Long> hiddenIds(long userId);
-
   @Select(
       "SELECT "
           + MovieMapper.COLUMNS

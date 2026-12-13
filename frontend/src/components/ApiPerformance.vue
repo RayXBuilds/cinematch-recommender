@@ -16,8 +16,37 @@ const alerts = {
   SLOW: "慢请求占比偏高",
   ERRORS_AND_SLOW: "服务端错误率和慢请求占比偏高",
 };
+type Timing = {
+  count: number;
+  avgMs: number;
+  p95Ms: number;
+  maxMs: number;
+};
 type Snapshot = {
   startedAt: string;
+  database?: {
+    pool?: {
+      active: number;
+      idle: number;
+      maximum: number;
+      waiting: number;
+    } | null;
+    tracking: boolean;
+    timeouts: number;
+    rollbacks: number;
+    acquisition: Timing;
+    usage: Timing;
+    transactions: Timing;
+  };
+  observationWrites?: {
+    perAccount: number;
+    limitMs: number;
+    waiting: number;
+    immediate: number;
+    timeouts: number;
+    interruptions: number;
+    waits: Timing;
+  };
   recent?: {
     seconds: number;
     thresholds: {
@@ -44,6 +73,20 @@ const snapshot = ref<Snapshot>(),
   loading = ref(false),
   query = ref(""),
   failuresOnly = ref(false);
+const writes = computed(() => snapshot.value?.observationWrites);
+const database = computed(() => snapshot.value?.database);
+const timings = computed(() => {
+  const db = database.value;
+  if (!db) return [];
+  const rows = [{ label: "事务耗时", ...db.transactions }];
+  if (db.tracking) {
+    rows.unshift(
+      { label: "获取连接", ...db.acquisition },
+      { label: "连接占用", ...db.usage },
+    );
+  }
+  return rows;
+});
 const routes = computed(() => {
   const term = query.value.trim().toLowerCase();
   return snapshot.value?.routes.filter(
@@ -165,6 +208,72 @@ onUnmounted(() => controller.abort());
           {{ recent.rules.errorPercent }}%，或耗时至少
           {{ recent.rules.slowMs }} ms 的请求占比达到
           {{ recent.rules.slowPercent }}% 时触发告警。
+        </p>
+      </section>
+      <section
+        v-if="database"
+        class="performance-recent"
+        aria-label="数据库性能"
+      >
+        <h3>
+          数据库性能
+          <span v-if="database.pool" :class="{ failed: database.pool.waiting }">
+            使用中 {{ database.pool.active }} / {{ database.pool.maximum }} ·
+            空闲 {{ database.pool.idle }} · 当前等待 {{ database.pool.waiting }}
+          </span>
+        </h3>
+        <p>
+          <span v-if="database.tracking" :class="{ failed: database.timeouts }">
+            获取连接超时 {{ database.timeouts.toLocaleString() }} 次
+          </span>
+          <span v-else>未启用连接计时</span>
+          · 事务回滚 {{ database.rollbacks.toLocaleString() }} 次
+        </p>
+        <ul>
+          <li v-for="row in timings" :key="row.label">
+            <strong>{{ row.label }}</strong>
+            <template v-if="row.count">
+              <span>{{ row.count.toLocaleString() }} 次</span>
+              <span>平均 {{ row.avgMs }} ms</span>
+              <span>P95 上界 {{ row.p95Ms }} ms</span>
+              <span>最大 {{ row.maxMs }} ms</span>
+            </template>
+            <span v-else class="muted">暂无样本</span>
+          </li>
+        </ul>
+        <p class="muted">
+          当前实例累计，包含 JDBC
+          会话和后台任务。获取连接计入超时等待，连接占用按整毫秒记录。事务从开启成功计至完成。
+        </p>
+      </section>
+      <section
+        v-if="writes"
+        class="performance-recent"
+        aria-label="推荐观察写入"
+      >
+        <h3>
+          推荐观察写入
+          <span
+            >每账号 {{ writes.perAccount }} 个名额 · 当前排队
+            {{ writes.waiting }}</span
+          >
+        </h3>
+        <p>
+          直接放行 {{ writes.immediate.toLocaleString() }} 次 · 排队
+          {{ writes.waits.count.toLocaleString() }} 次 ·
+          <span :class="{ failed: writes.timeouts }"
+            >超时转交数据库 {{ writes.timeouts.toLocaleString() }} 次</span
+          >
+          · 中断 {{ writes.interruptions.toLocaleString() }} 次
+        </p>
+        <p v-if="writes.waits.count">
+          排队平均 {{ writes.waits.avgMs }} ms · P95 上界
+          {{ writes.waits.p95Ms }} ms · 最大 {{ writes.waits.maxMs }} ms
+        </p>
+        <p class="muted">
+          仅统计当前实例在申请数据库连接前的等待。排队超过
+          {{ writes.limitMs }} ms
+          后仍尝试写入。排队耗时包含超时，不含直接放行和中断。
         </p>
       </section>
       <p class="muted metrics-note" role="status">

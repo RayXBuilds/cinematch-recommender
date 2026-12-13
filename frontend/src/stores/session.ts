@@ -25,6 +25,26 @@ function clearIdentity() {
   user.value = null;
   resources.forEach((resource) => resource.clear());
 }
+let changes: BroadcastChannel | undefined;
+try {
+  changes = new BroadcastChannel("cinematch-session");
+} catch {
+  // Some browsing contexts restrict cross-tab communication.
+}
+if (changes) {
+  changes.onmessage = ({ data }) => {
+    if (data !== "changed") return;
+    // Discard old requests and private state before asking the server who is signed in.
+    ready.value = false;
+    authOpen.value = false;
+    clearIdentity();
+    void loadSession();
+  };
+  import.meta.hot?.dispose(() => {
+    changes?.close();
+    changes = undefined;
+  });
+}
 onAuthenticationFailure(() => {
   request++;
   clearIdentity();
@@ -38,13 +58,20 @@ export function requireUser() {
   authOpen.value = true;
   return false;
 }
-export async function loadSession() {
+export function loadSession() {
+  return readSession(false);
+}
+async function readSession(afterAuth: boolean) {
   const current = ++request;
   sessionError.value = "";
   try {
     const session = await api<{ user: User | null; csrfToken: string }>(
       "/session",
-    );
+    ).finally(() => {
+      // Login and logout rotate the CSRF cookie. Let this tab renew it first.
+      // Only the tab that changed the session broadcasts, never a reader.
+      if (afterAuth) changes?.postMessage("changed");
+    });
     if (current !== request) return;
     if (user.value?.id !== session.user?.id) clearIdentity();
     user.value = session.user;
@@ -60,12 +87,22 @@ export async function loadSession() {
     if (current === request) ready.value = true;
   }
 }
+export async function login(username: string, password: string) {
+  await api("/auth/login", {
+    method: "POST",
+    body: new URLSearchParams({
+      username: username.trim().toLowerCase(),
+      password,
+    }),
+  });
+  await readSession(true);
+}
 export async function logout() {
   try {
     await api("/auth/logout", { method: "POST" });
-    request++;
+    ready.value = false;
     clearIdentity();
-    await loadSession();
+    await readSession(true);
     notify("已退出登录");
   } catch (error) {
     if ((error as Error).name !== "AbortError")

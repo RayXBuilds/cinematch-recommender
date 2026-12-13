@@ -6,6 +6,7 @@ import jakarta.validation.constraints.*;
 import java.util.*;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -77,8 +78,12 @@ public class TopicController {
 
   @PostMapping("/api/admin/topics")
   @ResponseStatus(HttpStatus.CREATED)
+  @Transactional
   public Map<String, String> create(@Valid @RequestBody Input in) {
     validate(in);
+    // Serialize the capacity check across instances, including an empty topic table.
+    // Locking the catalog singleton does not advance the movie cache revision.
+    jdbc.queryForObject("SELECT id FROM catalog_revision WHERE id=1 FOR UPDATE", Integer.class);
     if (jdbc.queryForObject("SELECT COUNT(*) FROM catalog_topics", Long.class) >= 50)
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "最多保存 50 个专题");
     String id = UUID.randomUUID().toString();

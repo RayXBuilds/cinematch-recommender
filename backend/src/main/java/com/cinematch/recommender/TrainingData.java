@@ -20,7 +20,7 @@ public class TrainingData {
       String sourceUrl,
       String imdbId,
       String evidence) {
-    public boolean matches(Movie movie) {
+    public boolean matches(MovieProfile movie) {
       return movie.id() == movieId
           && movie.releaseYear() == releaseYear
           && (sourceUrl != null && !sourceUrl.isBlank()

@@ -82,23 +82,16 @@ function useCatalogRequest<T>(path: () => string | undefined) {
       data.value = undefined;
       error.value = "";
       const request = new AbortController();
-      const timer = window.setTimeout(() => {
-        request.abort();
-        error.value = "请求超时，请稍后重试";
-      }, 15000);
-      onCleanup(() => {
-        window.clearTimeout(timer);
-        request.abort();
-      });
+      onCleanup(() => request.abort());
       try {
-        const result = await api<T>(url, { signal: request.signal });
+        const result = await api<T>(url, {
+          signal: request.signal,
+        });
         if (request.signal.aborted) return;
         loaded = url;
         data.value = result;
       } catch (e) {
         if (!request.signal.aborted) error.value = (e as Error).message;
-      } finally {
-        window.clearTimeout(timer);
       }
     },
     { immediate: true },

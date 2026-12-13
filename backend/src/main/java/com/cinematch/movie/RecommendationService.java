@@ -1,6 +1,7 @@
 package com.cinematch.movie;
 
 import com.cinematch.library.LibraryMapper;
+import java.time.Duration;
 import java.util.*;
 import java.util.function.Function;
 import org.springframework.stereotype.Service;
@@ -26,16 +27,30 @@ public class RecommendationService {
     public boolean explore() {
       return discoverySlots == 6;
     }
+
+    private boolean publicFirstPage() {
+      return (discoverySlots == 0 || discoverySlots == 6)
+          && genres.isEmpty() && maxRuntime == 0 && skipped.isEmpty();
+    }
   }
 
   private final RecommendationFeatures features = new RecommendationFeatures();
+  private record PublicOrder(RecommendationFeatures.Pool pool, boolean explore) {}
+
+  // Only the two unfiltered, anonymous first pages. Never cache a request ID or user context.
+  private final CatalogReads<PublicOrder, List<Pick>> publicOrders =
+      new CatalogReads<>(2, Duration.ofMinutes(5).toNanos(), System::nanoTime);
 
   record Scores(
       Map<Long, Double> collaborative,
       Map<Long, Double> predictions,
       double modelWeight,
       Map<Long, Double> adjustments,
-      boolean boostTail) {}
+      boolean boostTail) {
+    private boolean neutral() {
+      return collaborative.isEmpty() && predictions.isEmpty() && adjustments.isEmpty() && !boostTail;
+    }
+  }
 
   int headThreshold(List<Movie> candidates) {
     return features.catalog(candidates).headThreshold();
@@ -48,7 +63,6 @@ public class RecommendationService {
       double content,
       double neighbor,
       boolean modelReason,
-      Map<String, Double> vector,
       int index) {
     boolean withinDirectorLimit(Map<String, Integer> selected) {
       for (String director : terms.directors())
@@ -132,7 +146,29 @@ public class RecommendationService {
 
   List<Pick> rankWithScores(
       List<Movie> candidates,
-      List<Movie> saved,
+      List<? extends MovieProfile> saved,
+      List<LibraryMapper.Entry> entries,
+      List<LibraryMapper.Review> reviews,
+      List<String> preferredGenres,
+      Set<Long> hidden,
+      Options options,
+      Scores scores) {
+    if (!Double.isFinite(scores.modelWeight()) || scores.modelWeight() < 0 || scores.modelWeight() > 10)
+      throw new IllegalArgumentException("Invalid model weight");
+    if (saved.isEmpty() && entries.isEmpty() && reviews.isEmpty() && preferredGenres.isEmpty()
+        && hidden.isEmpty() && options.publicFirstPage() && scores.neutral()) {
+      var key = new PublicOrder(new RecommendationFeatures.Pool(candidates), options.explore());
+      return publicOrders.get(key, () -> compute(
+          key.pool().movies(), List.of(), List.of(), List.of(), List.of(), Set.of(),
+          new Options(key.explore(), Set.of(), 0, Set.of()),
+          new Scores(Map.of(), Map.of(), 0, Map.of(), false)));
+    }
+    return compute(candidates, saved, entries, reviews, preferredGenres, hidden, options, scores);
+  }
+
+  private List<Pick> compute(
+      List<Movie> candidates,
+      List<? extends MovieProfile> saved,
       List<LibraryMapper.Entry> entries,
       List<LibraryMapper.Review> reviews,
       List<String> preferredGenres,
@@ -140,8 +176,6 @@ public class RecommendationService {
       Options options,
       Scores scores) {
     double modelWeight = scores.modelWeight();
-    if (!Double.isFinite(modelWeight) || modelWeight < 0 || modelWeight > 10)
-      throw new IllegalArgumentException("Invalid model weight");
     Map<Long, Integer> ratings = new HashMap<>();
     reviews.forEach(r -> ratings.put(r.movieId(), r.stars()));
     Map<Long, String> statuses = new HashMap<>();
@@ -156,13 +190,13 @@ public class RecommendationService {
         negative = new HashMap<>(),
         genreAffinity = new HashMap<>(),
         directorAffinity = new HashMap<>();
-    for (Movie m : saved) {
+    for (var m : saved) {
       Integer stars = ratings.get(m.id());
       double weight =
           stars != null ? (stars - 3) : "WATCHLIST".equals(statuses.get(m.id())) ? .45 : .1;
       if (weight == 0) continue;
       var target = weight > 0 ? positive : negative;
-      space.vectors().get(m.id()).forEach((f, v) -> target.merge(f, Math.abs(weight) * v, Double::sum));
+      space.vector(m.id()).forEach((f, v) -> target.merge(f, Math.abs(weight) * v, Double::sum));
       var terms = space.terms().get(m.id());
       terms.genres().forEach(g -> genreAffinity.merge(g, weight, Double::sum));
       terms.directors().forEach(d -> directorAffinity.merge(d, weight, Double::sum));
@@ -176,16 +210,19 @@ public class RecommendationService {
     // An explicit genre with no viewing history is a starting point, not a strong taste model.
     boolean contextualColdStart =
         ratings.isEmpty() && statuses.isEmpty() && !options.genres().isEmpty();
+    var rows = catalog.rowsFor(space, saved, excluded);
+    double[] contentScores = positive.isEmpty() && negative.isEmpty()
+        ? null : rows.content(positive, negative);
     List<Scored> remaining = new ArrayList<>(candidates.size());
-    for (Movie m : candidates) {
+    for (int i = 0; i < catalog.movies().size(); i++) {
+      Movie m = catalog.movies().get(i);
       if (excluded.contains(m.id())) continue;
       if (options.maxRuntime() > 0 && (m.runtime() <= 0 || m.runtime() > options.maxRuntime()))
         continue;
       var terms = catalog.space().terms().get(m.id());
       if (!options.genres().isEmpty() && Collections.disjoint(terms.genres(), options.genres()))
         continue;
-      Map<String, Double> vector = space.vectors().get(m.id());
-      double content = dot(vector, positive) - .8 * dot(vector, negative);
+      double content = contentScores == null ? 0 : contentScores[i];
       double neighbor = scores.collaborative().getOrDefault(m.id(), 0.0);
       double quality =
           (m.rating() * Math.max(0, m.ratingCount()) + 7.5 * 1000)
@@ -202,9 +239,9 @@ public class RecommendationService {
       }
       boolean modelReason = modelWeight > 0 && prediction != null && prediction >= 3.5;
       remaining.add(
-          new Scored(m, score, terms, content, neighbor, modelReason, vector, remaining.size()));
+          new Scored(m, score, terms, content, neighbor, modelReason, i));
     }
-    var ranking = new Reranker(remaining, catalog.headThreshold(), catalog.maxPopularity());
+    var ranking = new Reranker(remaining, rows, catalog.headThreshold(), catalog.maxPopularity());
     return ranking.select(
         options, scores.boostTail(), item -> reason(item, genreAffinity, directorAffinity, negative.isEmpty()));
   }
@@ -240,6 +277,7 @@ public class RecommendationService {
     private static final double MAX_BONUS = .08;
     private static final double SIMILARITY_WEIGHT = .08;
     private final List<Scored> remaining;
+    private final CandidateVectors.Rows rows;
     private final int headThreshold;
     private final double logPopularity;
     private final List<Scored> selected = new ArrayList<>(12);
@@ -247,7 +285,8 @@ public class RecommendationService {
     private final double[] maxSimilarity;
     private final int[] compared;
 
-    Reranker(List<Scored> remaining, int headThreshold, int maxPopularity) {
+    Reranker(List<Scored> remaining, CandidateVectors.Rows rows, int headThreshold, int maxPopularity) {
+      this.rows = rows;
       remaining.sort(
           Comparator.comparingDouble(Scored::score)
               .reversed()
@@ -255,8 +294,8 @@ public class RecommendationService {
       this.remaining = remaining;
       this.headThreshold = headThreshold;
       logPopularity = Math.log1p(maxPopularity);
-      maxSimilarity = new double[remaining.size()];
-      compared = new int[remaining.size()];
+      maxSimilarity = new double[rows.size()];
+      compared = new int[rows.size()];
     }
 
     List<Pick> select(Options options, boolean boostTail, Function<Scored, String> reason) {
@@ -314,7 +353,7 @@ public class RecommendationService {
         while ((adjusted > bestScore || (adjusted == bestScore && winsTie))
             && compared[k] < selected.size()) {
           var prior = selected.get(compared[k]++);
-          maxSimilarity[k] = Math.max(maxSimilarity[k], dot(item.vector, prior.vector));
+          maxSimilarity[k] = Math.max(maxSimilarity[k], rows.similarity(k, prior.index));
           adjusted = item.score - SIMILARITY_WEIGHT * maxSimilarity[k] + bonus;
         }
         if (winner < 0 || adjusted > bestScore || (adjusted == bestScore && winsTie)) {
@@ -324,12 +363,5 @@ public class RecommendationService {
       }
       return winner;
     }
-  }
-
-  private static double dot(Map<String, Double> a, Map<String, Double> b) {
-    if (a.isEmpty() || b.isEmpty()) return 0;
-    return a.entrySet().stream()
-        .mapToDouble(e -> e.getValue() * b.getOrDefault(e.getKey(), 0.0))
-        .sum();
   }
 }

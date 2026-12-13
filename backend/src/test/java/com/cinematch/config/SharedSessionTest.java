@@ -3,13 +3,21 @@ package com.cinematch.config;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.cinematch.CineMatchApplication;
+import com.zaxxer.hikari.HikariDataSource;
 import java.net.*;
 import java.net.http.*;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.core.convert.ConversionFailedException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.support.JdbcTransactionManager;
+import org.springframework.session.Session;
+import org.springframework.session.SessionRepository;
+import org.springframework.session.jdbc.JdbcIndexedSessionRepository;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.json.JsonMapper;
 
 /** Two separate servlet containers, security chains and connection pools on one disposable DB. */
@@ -62,6 +70,59 @@ class SharedSessionTest {
     assertTrue(cookie.contains("HttpOnly"));
     assertTrue(cookie.contains("SameSite=Lax"));
     return cookie.split(";", 2)[0];
+  }
+
+  @Test
+  void retainsNewTransactionsWhenThePoolDisablesAutoCommit() {
+    try (browser; var source = new HikariDataSource()) {
+      source.setJdbcUrl(database);
+      source.setAutoCommit(false);
+      var operations = new SharedSessionConfig()
+          .springSessionTransactionOperations(new JdbcTransactionManager(source), source);
+      assertEquals(Boolean.TRUE, operations.execute(status -> status.isNewTransaction()));
+    }
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void skipsOnlyStandaloneLookupsAndRollsBackFailedAttributeWrites() {
+    try (browser; var node = start()) {
+      SessionRepository<Session> repository =
+          (SessionRepository<Session>) (SessionRepository<?>) node.getBean(JdbcIndexedSessionRepository.class);
+      var jdbc = node.getBean(JdbcTemplate.class);
+      var metrics = node.getBean(DatabasePerformance.class);
+      var session = repository.createSession();
+      session.setAttribute("name", "value");
+      repository.save(session);
+      var baseline = metrics.snapshot();
+      assertTrue(baseline.transactions().count() > 0);
+      assertEquals("value", repository.findById(session.getId()).getAttribute("name"));
+      assertEquals(baseline.transactions().count(), metrics.snapshot().transactions().count());
+      // Scheduled expiry cleanup can also borrow a connection during this assertion.
+      assertTrue(metrics.snapshot().acquisition().count() > baseline.acquisition().count());
+
+      var outer = new TransactionTemplate(node.getBean(PlatformTransactionManager.class));
+      outer.executeWithoutResult(status -> {
+        assertNotNull(repository.findById(session.getId()));
+        assertEquals(baseline.transactions().count() + 1, metrics.snapshot().transactions().count());
+      });
+      assertEquals(baseline.transactions().count() + 2, metrics.snapshot().transactions().count());
+
+      var broken = repository.createSession();
+      broken.setAttribute("not-serializable", new Object());
+      assertThrows(ConversionFailedException.class, () -> repository.save(broken));
+      assertEquals(baseline.rollbacks() + 1, metrics.snapshot().rollbacks());
+      assertEquals(0, jdbc.queryForObject(
+          "SELECT COUNT(*) FROM SPRING_SESSION WHERE SESSION_ID=?", Integer.class, broken.getId()));
+
+      String originalId = session.getId();
+      session.changeSessionId();
+      session.setAttribute("name", new Object());
+      assertThrows(ConversionFailedException.class, () -> repository.save(session));
+      assertNull(repository.findById(session.getId()));
+      assertEquals("value", repository.findById(originalId).getAttribute("name"));
+      assertEquals(baseline.rollbacks() + 2, metrics.snapshot().rollbacks());
+    }
   }
 
   @Test

@@ -6,12 +6,15 @@ import {
   user,
   libraryUnavailable,
   authOpen,
-  loadLibrary,
+  restoreStatus,
+  setMovieStatus,
   movieStatus,
   requireUser,
   notify,
 } from "../state";
-import type { Movie, Review } from "../types";
+import { useReviewDraft } from "../composables/reviewDraft";
+import ReviewConflict from "../components/ReviewConflict.vue";
+import type { Movie } from "../types";
 import MovieCard from "../components/MovieCard.vue";
 import Icon from "../components/Icon.vue";
 import CollectionPicker from "../components/CollectionPicker.vue";
@@ -19,6 +22,7 @@ const collectionMovies = ref<number[]>([]);
 import { ratingLabel, sourceNote } from "../movieSource";
 const route = useRoute();
 const movie = ref<Movie>();
+const movieAttempt = ref(0);
 type PublicReview = { displayName: string; stars: number; body: string };
 const {
   items: reviews,
@@ -32,13 +36,20 @@ const {
 } = useMovieList<Movie>("related");
 const loading = ref(true),
   error = ref(""),
-  stars = ref(0),
-  body = ref(""),
-  reviewReady = ref(false),
-  reviewError = ref(""),
-  reviewAttempt = ref(0),
-  submitting = ref(false),
   saving = ref(false);
+const {
+  stars,
+  body,
+  ready: reviewReady,
+  reading,
+  readError: reviewError,
+  busy: submitting,
+  error: saveError,
+  latest,
+  resolve,
+  read,
+  save,
+} = useReviewDraft(() => Number(route.params.id));
 const removed = ref<"WATCHLIST" | "WATCHED" | null>(null);
 const status = computed(() => movie.value && movieStatus(movie.value.id));
 const statusDisabled = computed(
@@ -79,8 +90,8 @@ function useMovieList<T>(section: "related" | "reviews") {
   return { items, failed, retry: () => attempt.value++ };
 }
 watch(
-  () => route.params.id,
-  async (id, _, onCleanup) => {
+  [() => route.params.id, movieAttempt],
+  async ([id], _, onCleanup) => {
     const current = new AbortController();
     onCleanup(() => current.abort());
     loading.value = true;
@@ -103,56 +114,34 @@ watch(
   },
   { immediate: true },
 );
-// A library refresh contains only rating summaries. It must never reset the draft.
-watch(
-  [() => route.params.id, () => user.value?.id, reviewAttempt],
-  async ([id, owner], _, onCleanup) => {
-    reviewReady.value = false;
-    reviewError.value = "";
-    stars.value = 0;
-    body.value = "";
-    if (!owner || !id) return;
-    const request = new AbortController();
-    onCleanup(() => request.abort());
-    try {
-      const own = await api<Review>(`/me/reviews/${id}`, {
-        signal: request.signal,
-      });
-      if (request.signal.aborted) return;
-      stars.value = own.stars;
-      body.value = own.body;
-      reviewReady.value = true;
-    } catch (e) {
-      if (!request.signal.aborted && (e as Error).name !== "AbortError")
-        reviewError.value = (e as Error).message || "请稍后重试";
-    }
-  },
-  { immediate: true },
-);
 watch(
   () => user.value?.id,
   () => (removed.value = null),
 );
-async function setStatus(next: "WATCHLIST" | "WATCHED" | null) {
+watch(status, (current) => {
+  if (current) removed.value = null;
+});
+async function setStatus(next: "WATCHLIST" | "WATCHED" | null, undo = false) {
   if (!movie.value || statusDisabled.value || !requireUser()) return;
   const id = movie.value.id,
     owner = user.value?.id,
     previous = movieStatus(id);
   saving.value = true;
   try {
-    await api(`/me/library/${id}`, {
-      method: next ? "PUT" : "DELETE",
-      ...(next ? { body: JSON.stringify({ status: next }) } : {}),
-    });
-    await loadLibrary();
+    const current = undo
+      ? await restoreStatus([{ movieId: id, status: next }], "REMOVE")
+      : await setMovieStatus(id, next);
     if (movie.value?.id !== id || user.value?.id !== owner) return;
-    removed.value = next ? null : previous || null;
+    removed.value = current && !next ? previous || null : null;
+    if (!current) return;
     notify(
-      next === "WATCHED"
-        ? "已标记看过，可以继续留下评分"
-        : next === "WATCHLIST"
-          ? "已加入想看"
-          : "已移出片单，评分和短评保留",
+      undo
+        ? "已撤销移出片单"
+        : next === "WATCHED"
+          ? "已标记看过，可以继续留下评分"
+          : next === "WATCHLIST"
+            ? "已加入想看"
+            : "已移出片单，评分和短评保留",
     );
   } catch (e) {
     if ((e as Error).name !== "AbortError" && owner === user.value?.id)
@@ -162,34 +151,10 @@ async function setStatus(next: "WATCHLIST" | "WATCHED" | null) {
   }
 }
 async function submitReview() {
-  if (
-    !user.value ||
-    !movie.value ||
-    !reviewReady.value ||
-    !stars.value ||
-    saving.value ||
-    submitting.value
-  )
-    return;
-  const id = movie.value.id,
-    owner = user.value.id;
-  submitting.value = true;
-  try {
-    await api(`/me/reviews/${id}`, {
-      method: "PUT",
-      body: JSON.stringify({ stars: stars.value, body: body.value }),
-    });
-    await loadLibrary();
-    if (movie.value?.id !== id || user.value?.id !== owner) return;
-    removed.value = null;
-    refreshReviews();
-    notify("评分已保存，也为你标记了「看过」");
-  } catch (e) {
-    if ((e as Error).name !== "AbortError" && owner === user.value?.id)
-      notify((e as Error).message);
-  } finally {
-    submitting.value = false;
-  }
+  if (!movie.value || saving.value || !(await save())) return;
+  removed.value = null;
+  refreshReviews();
+  notify("评分已保存，也为你标记了「看过」");
 }
 </script>
 <template>
@@ -205,6 +170,9 @@ async function submitReview() {
     <Icon name="Film" :size="40" />
     <h1>这一幕暂时无法呈现</h1>
     <p>{{ error }}</p>
+    <button class="button secondary" @click="movieAttempt++">
+      重试加载电影详情
+    </button>
     <RouterLink to="/" class="button primary">回到电影世界</RouterLink>
   </div>
   <div v-else class="detail-page">
@@ -271,7 +239,7 @@ async function submitReview() {
               v-if="removed"
               class="text-link"
               :disabled="statusDisabled"
-              @click="setStatus(removed)"
+              @click="setStatus(removed, true)"
             >
               撤销移出片单
             </button>
@@ -328,15 +296,11 @@ async function submitReview() {
             <form v-if="user" @submit.prevent="submitReview">
               <p v-if="reviewError" class="form-error" role="alert">
                 无法读取你的短评。{{ reviewError }}
-                <button
-                  type="button"
-                  class="text-link"
-                  @click="reviewAttempt++"
-                >
+                <button type="button" class="text-link" @click="read()">
                   重试加载短评
                 </button>
               </p>
-              <p v-else-if="!reviewReady" class="muted small" role="status">
+              <p v-else-if="reading" class="muted small" role="status">
                 正在读取你的观影记录…
               </p>
               <div class="star-picker" role="group" aria-label="我的电影评分">
@@ -362,6 +326,14 @@ async function submitReview() {
                 rows="3"
                 placeholder="哪一个瞬间，留在了你的心里？（短评选填）"
               ></textarea>
+              <ReviewConflict
+                v-if="latest"
+                :latest="latest"
+                @resolve="resolve"
+              />
+              <p v-if="saveError" class="form-error" role="alert">
+                {{ saveError }}
+              </p>
               <div class="review-form-bottom">
                 <span>{{ body.length }} / 2000</span
                 ><button

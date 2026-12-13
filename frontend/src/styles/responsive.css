@@ -569,7 +569,7 @@
   .preference-note > .text-link {
     margin-left: 0;
   }
-  .inner-page > .section-heading > .small {
+  .inner-page > .section-heading:not(.recommendation-results-heading) > .small {
     display: none;
   }
   .library-stats > div {

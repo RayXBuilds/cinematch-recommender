@@ -41,12 +41,13 @@ class LibraryServiceTest {
         user);
     for (int i = 0; i < movies.length; i++)
       jdbc.update(
-          "INSERT INTO recommendation_observations(run_id,movie_id,position,exposed_at)"
-              + " VALUES(?,?,?,?)",
+          "INSERT INTO recommendation_observations(run_id,movie_id,position,exposed_at,exposure_user_id)"
+              + " VALUES(?,?,?,?,?)",
           id,
           movies[i],
           i + 1,
-          exposure == null ? null : Timestamp.from(exposure));
+          exposure == null ? null : Timestamp.from(exposure),
+          exposure == null ? null : user);
   }
 
   private List<Long> saved(String run) {
@@ -55,6 +56,21 @@ class LibraryServiceTest {
             + " ORDER BY movie_id",
         Long.class,
         run);
+  }
+
+  @Test
+  void attributionRequiresMatchingOwnersOnBothTheRunAndCard() {
+    long user = account();
+    long other = account();
+    run("owned", user, Instant.now().minusSeconds(60), 1, 2);
+    run("wrong-owner", other, Instant.now(), 1, 2);
+    jdbc.update("UPDATE recommendation_observations SET exposure_user_id=? WHERE run_id='wrong-owner'", user);
+    library.batch(user, List.of(1L, 2L), "WATCHLIST");
+    library.review(user, 1, 5, "");
+    assertEquals(List.of(1L, 2L), saved("owned"));
+    assertTrue(saved("wrong-owner").isEmpty());
+    assertEquals("owned", jdbc.queryForObject("SELECT run_id FROM recommendation_observations"
+        + " WHERE run_id IN ('owned','wrong-owner') AND rated_at IS NOT NULL", String.class));
   }
 
   @Test
@@ -71,7 +87,7 @@ class LibraryServiceTest {
     assertEquals(List.of(1L, 3L), saved("recent"));
     assertEquals(List.of(2L), saved("previous"));
     for (var run : List.of("other", "expired", "unseen")) assertTrue(saved(run).isEmpty());
-    observations.setting(user, false);
+    observations.setting(jdbc.queryForObject("SELECT username FROM users WHERE id=?", String.class, user), false);
     library.batch(user, List.of(6L), "WATCHED");
     assertTrue(saved("paused").isEmpty());
   }

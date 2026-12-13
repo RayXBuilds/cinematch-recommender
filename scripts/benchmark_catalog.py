@@ -21,9 +21,17 @@ CATALOG = ROOT / 'data/catalog'
 DEFAULT_JAR = ROOT / 'backend/target/cinematch-2.0.0-SNAPSHOT.jar'
 
 
-@contextmanager
 def isolated_app(jar):
     """Always launch a separate process on loopback with a fresh in-memory database."""
+    return launch_app(jar, {
+        'DATABASE_URL': 'jdbc:h2:mem:browse;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1',
+        'DATABASE_USERNAME': 'sa', 'DATABASE_PASSWORD': '', 'SESSION_JDBC_ENABLED': 'false',
+    })
+
+
+@contextmanager
+def launch_app(jar, database):
+    """Run a trusted local build against the benchmark's disposable database."""
     java = Path(os.environ['JAVA_HOME']) / 'bin/java' if 'JAVA_HOME' in os.environ else 'java'
     with tempfile.TemporaryDirectory(prefix='cinematch-browse-') as workspace:
         log = Path(workspace) / 'app.log'
@@ -33,15 +41,17 @@ def isolated_app(jar):
         command = [
             java, '-Xms384m', '-Xmx512m', '-jar', jar.resolve(strict=True),
             '--server.address=127.0.0.1', f'--server.port={port}',
-            '--spring.datasource.url=jdbc:h2:mem:browse;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1',
-            '--spring.datasource.username=sa', '--spring.datasource.password=',
-            '--app.admin.username=', '--app.admin.password=', '--app.recommender.train=',
+            '--app.recommender.train=',
             f'--app.recommender.data-directory={workspace}/models',
             f'--app.catalog.import-file={CATALOG}/movies.json',
             f'--app.catalog.poster-directory={CATALOG}/posters',
         ]
+        if not database.get('ADMIN_USERNAME'):
+            command.extend(['--app.admin.username=', '--app.admin.password='])
         with log.open('w') as output:
-            process = subprocess.Popen(command, cwd=workspace, stdout=output, stderr=subprocess.STDOUT)
+            env = {key: os.environ[key] for key in ('HOME', 'PATH', 'JAVA_HOME', 'LANG') if key in os.environ}
+            process = subprocess.Popen(command, cwd=workspace, env={**env, **database},
+                                       stdout=output, stderr=subprocess.STDOUT)
             try:
                 deadline = time.monotonic() + 60
                 while 'Catalog import complete' not in log.read_text(errors='replace'):

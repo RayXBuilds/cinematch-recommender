@@ -9,6 +9,12 @@ public interface AccountMapper {
           + " #{username}")
   Account findByUsername(String username);
 
+  @Select("SELECT id, username, display_name, role FROM users WHERE username=#{username}")
+  Account.PublicAccount publicAccount(String username);
+
+  @Select("SELECT id FROM users WHERE username=#{username}")
+  Long findId(String username);
+
   @Insert(
       "INSERT INTO users(username, display_name, password_hash, role) VALUES(#{username},"
           + " #{displayName}, #{passwordHash}, #{role})")

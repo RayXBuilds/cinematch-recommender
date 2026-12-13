@@ -5,7 +5,10 @@ import { user, library, ready, authOpen } from "../state";
 import type { Movie, RecommendationStatus } from "../types";
 import ReviewEditor from "./ReviewEditor.vue";
 import Icon from "./Icon.vue";
-const props = defineProps<{ status?: RecommendationStatus }>();
+const props = defineProps<{
+  status?: RecommendationStatus;
+  feedbackRevision: number;
+}>();
 const movies = ref<Movie[] | null>(null),
   expanded = ref(false),
   editing = ref<Movie | null>(null),
@@ -40,7 +43,6 @@ let starterRequest: AbortController | undefined;
 async function loadStarters() {
   starterRequest?.abort();
   movies.value = null;
-  editing.value = null;
   starterError.value = "";
   if (!expanded.value || !ready.value || !user.value) return;
   const request = new AbortController();
@@ -55,8 +57,14 @@ async function loadStarters() {
   }
 }
 const owner = computed(() => user.value?.id);
-watch(owner, () => (expanded.value = false));
-watch([ready, owner, () => library.reviews, expanded], loadStarters);
+watch(owner, () => {
+  expanded.value = false;
+  editing.value = null;
+});
+watch(
+  [ready, owner, () => library.reviews, () => props.feedbackRevision, expanded],
+  loadStarters,
+);
 onUnmounted(() => starterRequest?.abort());
 </script>
 <template>

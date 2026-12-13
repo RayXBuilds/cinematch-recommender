@@ -38,6 +38,11 @@ public interface NeighborMapper {
         <if test='sharedWith != null'>AND own.user_id=#{sharedWith}</if>
       </script>
       """)
+  @ConstructorArgs({
+    @Arg(column = "user_id", javaType = long.class),
+    @Arg(column = "movie_id", javaType = long.class),
+    @Arg(column = "stars", javaType = int.class)
+  })
   List<Signal> ratings(
       @Param("users") Collection<Long> users,
       @Param("last") Profile last,

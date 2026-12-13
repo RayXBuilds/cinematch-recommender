@@ -1,6 +1,10 @@
 package com.cinematch.library;
 
 import com.cinematch.movie.Movie;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.List;
 import org.apache.ibatis.annotations.*;
 
@@ -8,9 +12,20 @@ import org.apache.ibatis.annotations.*;
 public interface LibraryMapper {
   record Entry(long movieId, String status) {}
 
-  record Review(long movieId, int stars, String body) {}
+  record Review(long movieId, int stars, String body) {
+    // Compare the content the editor actually saw, even within one timestamp tick.
+    String version() {
+      try {
+        byte[] bytes = (movieId + ":" + stars + ":" + body).getBytes(StandardCharsets.UTF_8);
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+      } catch (NoSuchAlgorithmException impossible) {
+        throw new IllegalStateException(impossible);
+      }
+    }
+  }
 
-  record PublicReview(String displayName, int stars, String body) {}
+  @Select("SELECT movie_id,stars,body FROM reviews WHERE user_id=#{user} AND movie_id=#{movie} FOR UPDATE")
+  Review lockReview(@Param("user") long user, @Param("movie") long movie);
 
   @Select(
       "SELECT movie_id, status FROM library_entries WHERE user_id=#{userId} ORDER BY updated_at"
@@ -28,23 +43,41 @@ public interface LibraryMapper {
   List<Review> ratingSummaries(long userId);
 
   @Select(
-      "SELECT u.display_name, r.stars, r.body FROM reviews r JOIN users u ON u.id=r.user_id WHERE"
-          + " movie_id=#{movieId} AND r.body != '' ORDER BY r.updated_at DESC LIMIT 20")
-  List<PublicReview> publicReviews(long movieId);
-
-  @Select(
       "SELECT "
           + MovieMapperColumns.PREFIXED
           + " FROM movies m JOIN library_entries l ON m.id=l.movie_id WHERE l.user_id=#{userId}"
           + " ORDER BY l.updated_at DESC, m.id DESC")
   List<Movie> movies(long userId);
 
+  // Start with both (user_id, movie_id) keys. LEFT JOIN keeps H2 from scanning movies first.
+  // Both foreign keys guarantee a match, including unlisted films and reviews kept after removal.
   @Select(
       "SELECT "
           + MovieMapperColumns.PREFIXED
-          + " FROM movies m WHERE EXISTS (SELECT 1 FROM library_entries l WHERE l.movie_id=m.id AND"
-          + " l.user_id=#{userId}) OR EXISTS (SELECT 1 FROM reviews r WHERE r.movie_id=m.id AND"
-          + " r.user_id=#{userId})")
+          + " FROM (SELECT movie_id FROM library_entries WHERE user_id=#{userId}"
+          + " UNION SELECT movie_id FROM reviews WHERE user_id=#{userId}) saved"
+          + " LEFT JOIN movies m ON m.id=saved.movie_id ORDER BY m.id")
+  // Resolve the record constructor once instead of matching all 18 names for every movie.
+  @ConstructorArgs({
+    @Arg(column = "id", javaType = long.class),
+    @Arg(column = "title", javaType = String.class),
+    @Arg(column = "original_title", javaType = String.class),
+    @Arg(column = "release_year", javaType = int.class),
+    @Arg(column = "genres", javaType = String.class),
+    @Arg(column = "runtime", javaType = int.class),
+    @Arg(column = "rating", javaType = double.class),
+    @Arg(column = "rating_count", javaType = int.class),
+    @Arg(column = "director", javaType = String.class),
+    @Arg(column = "country", javaType = String.class),
+    @Arg(column = "synopsis", javaType = String.class),
+    @Arg(column = "poster_url", javaType = String.class),
+    @Arg(column = "backdrop_url", javaType = String.class),
+    @Arg(column = "featured", javaType = boolean.class),
+    @Arg(column = "data_source", javaType = String.class),
+    @Arg(column = "source_id", javaType = String.class),
+    @Arg(column = "source_url", javaType = String.class),
+    @Arg(column = "source_snapshot", javaType = String.class)
+  })
   List<Movie> preferenceMovies(long userId);
 
   @Insert(

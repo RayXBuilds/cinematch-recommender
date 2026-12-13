@@ -75,29 +75,32 @@ class TailExperimentTest {
   @Test
   void theArmRecordedMatchesTheRankingAndPausedUsersGetTheOriginalOrder() {
     var catalog = mock(CatalogCache.class);
-    var profiles = mock(ProfileMapper.class);
-    var neighbors = mock(NeighborService.class);
+    var reader = mock(RecommendationReader.class);
     var observations = mock(RecommendationObservation.class);
     var service = new RecommendationApplicationService(
-        catalog, mock(LibraryMapper.class), profiles, neighbors, mock(FeedbackMapper.class),
-        new ModelPersonalizer(mock(ModelRegistry.class)), ranker, observations, experiment);
+        catalog, reader,
+        new ModelPersonalizer(mock(ModelRegistry.class)), ranker, observations, experiment,
+        new ObservationWriteLimiter());
     when(catalog.candidates()).thenReturn(pool());
     var history = LongStream.rangeClosed(21, 23)
         .mapToObj(id -> new LibraryMapper.Review(id, 4, "")).toList();
     for (String arm : List.of("treatment", "control")) {
       long user = LongStream.rangeClosed(1, 100)
           .filter(id -> experiment.assign(id, 1000).arm().equals(arm)).findFirst().orElseThrow();
-      when(neighbors.load(user)).thenReturn(new NeighborService.Evidence(history, Map.of()));
-      when(profiles.preferences(user)).thenReturn(new ProfileMapper.Preferences("", true))
-          .thenReturn(new ProfileMapper.Preferences("", false));
-      var result = service.page(user, DEFAULT);
+      var evidence = new NeighborService.Evidence(history, Map.of());
+      when(reader.forRanking("user" + user))
+          .thenReturn(new RecommendationReader.Inputs(
+              user, evidence, List.of(), List.of(), new ProfileMapper.Preferences("", true), Set.of()))
+          .thenReturn(new RecommendationReader.Inputs(
+              user, evidence, List.of(), List.of(), new ProfileMapper.Preferences("", false), Set.of()));
+      var result = service.page("user" + user, DEFAULT);
       assertEquals(arm.equals("control") ? 12 : 13, result.picks().getLast().movie().id());
       verify(observations).record(user, "balanced", 3, result.picks(),
           RecommendationObservation.VERSION, experiment.assign(user, 1000));
-      var paused = service.page(user, DEFAULT);
+      var paused = service.page("user" + user, DEFAULT);
       assertEquals(12, paused.picks().getLast().movie().id());
-      verify(observations).record(user, "balanced", 3, paused.picks(),
-          RecommendationObservation.VERSION, null);
+      assertNull(paused.requestId());
+      verify(observations, times(1)).record(eq(user), anyString(), anyInt(), anyList(), anyString(), any());
     }
   }
 }

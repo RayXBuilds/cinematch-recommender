@@ -61,6 +61,18 @@ class ApiPerformanceWebTest {
       var report = json.readTree(response.getContentAsByteArray());
       Instant.parse(report.path("startedAt").asText());
       assertFalse(report.toString().contains("private-"));
+      assertFalse(report.toString().contains("jdbc:"));
+      var writes = report.path("observationWrites");
+      assertEquals(2, writes.path("perAccount").asInt());
+      assertEquals(100, writes.path("limitMs").asInt());
+      assertTrue(writes.path("waits").path("p95Ms").isNumber());
+      assertTrue(writes.path("timeouts").isNumber());
+      var database = report.path("database");
+      assertTrue(database.path("tracking").asBoolean());
+      assertTrue(database.path("pool").path("maximum").asInt() > 0);
+      assertTrue(database.path("acquisition").path("count").asLong() > 0);
+      assertTrue(database.path("usage").path("count").asLong() > 0);
+      assertTrue(database.path("transactions").path("p95Ms").isNumber());
       assertFalse(report.path("routes").toString().contains("99887766"));
       assertEquals(1, report.path("routes").size());
       var row = report.path("routes").get(0);

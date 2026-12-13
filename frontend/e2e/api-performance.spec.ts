@@ -31,6 +31,17 @@ test("管理员按需查看接口性能，统计仅显示路径模板", async ({
   await expect(
     panel.getByRole("region", { name: "近期接口告警" }),
   ).toContainText("近 5 分钟");
+  const database = panel.getByRole("region", { name: "数据库性能" });
+  await expect(database).toContainText("当前等待");
+  await expect(database).toContainText("获取连接超时");
+  await expect(database.getByRole("listitem")).toHaveCount(3);
+  await expect(database).toContainText("连接占用");
+  await expect(database).toContainText("事务耗时");
+  await expect(database).not.toContainText("jdbc:");
+  const writes = panel.getByRole("region", { name: "推荐观察写入" });
+  await expect(writes).toContainText("每账号 2 个名额");
+  await expect(writes).toContainText("100 ms");
+  await expect(writes).not.toContainText("e2e_admin");
   await expect(
     panel.getByText("/api/movies/{id}", { exact: true }),
   ).toBeVisible();
@@ -81,6 +92,15 @@ test("接口性能支持重试、空状态、手动刷新和本地筛选", async
       json: {
         startedAt: "2026-12-12T10:00:00Z",
         routes: reports === 2 ? [] : rows,
+        observationWrites: {
+          perAccount: 2,
+          limitMs: 100,
+          waiting: 2,
+          immediate: 15,
+          timeouts: 1,
+          interruptions: 0,
+          waits: { count: 3, avgMs: 42, p95Ms: 102, maxMs: 102 },
+        },
       },
     });
   });
@@ -90,6 +110,10 @@ test("接口性能支持重试、空状态、手动刷新和本地筛选", async
   await expect(panel.getByRole("alert")).toContainText("统计暂不可用");
   await panel.getByRole("button", { name: "重试" }).click();
   await expect(panel.getByText("暂无已完成的接口请求。")).toBeVisible();
+  const writes = panel.getByRole("region", { name: "推荐观察写入" });
+  await expect(writes).toContainText("当前排队 2");
+  await expect(writes).toContainText("超时转交数据库 1 次");
+  await expect(writes).toContainText("排队平均 42 ms · P95 上界 102 ms");
   await panel.getByRole("button", { name: "刷新统计" }).click();
   await expect(panel.getByRole("status")).toContainText(
     "24 次请求，其中 1 次失败",
